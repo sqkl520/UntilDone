@@ -5,7 +5,11 @@ CLAUDE.local.md
 local/
 
 # ── 运行台账：由主线程写入，可能含会话 ID 与本机路径 ──
-tasks/runs/
+# 用 `tasks/runs/*` 而不是 `tasks/runs/`：后者把目录本身排除了，
+# Git 不再列它，下一行的 `!` 就救不回 `.gitkeep`（gitignore(5) 的硬限制）。
+# 实测 2026-11-29：旧写法下 `git add --dry-run tasks/runs/.gitkeep` 报
+# "The following paths are ignored"，改成 `*` 后能正常加入。
+tasks/runs/*
 !tasks/runs/.gitkeep
 
 # ── 闸门本机会话状态：每个工作区一份，含签名密钥 ──────────
