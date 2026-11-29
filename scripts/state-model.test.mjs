@@ -368,24 +368,37 @@ test('FAILED 与 BLOCKED 优先于 WAITING（严重度排序）', () => {
 
 // ── normalizeBash：性能与正确性（2026-11-01）──────────────────────
 
-test('normalizeBash 处理长字符串不随长度变慢', () => {
-  // 实测：真实语料 52,309 条命令，最慢一条 11.3ms 处理 207 字符——
-  // 不是回溯，是 `out += ch` 的 O(n²)。改成数组 + join 后同一批 5894ms → 1957ms。
+test('normalizeBash 把引号内的长串归一化掉（长度不影响签名）', () => {
+  // ── 这条测试换过两次判据，两次都是因为它原来测不出自己声称的东西 ──────
   //
-  // 长字符串被整体替换成 <str>，不逐字符复制，所以 200 与 6400 字符耗时应当相当
-  // （实测比值约 0.8）。退回字符串拼接后会明显变慢。
+  // **第一版（← 到 2026-11-29）**：`large < small * 6`，单次墙钟比值。
+  //   CI 上红过（run 46246299891）。但它是「判据不稳定」，不是「代码坏了」。
+  //
+  // **第二版（我当场的修法）**：改为 5 轮中位数 + 阈值放宽到 12。
+  //   然后我做负向验证——把逐字符拼接注入回去，**测试照样绿**。
+  //   继续查下去发现更糟的事：真 O(n²) 与线性在 32 倍长度下的比值是
+  //   **8.2 vs 11.9** —— V8 的 rope 优化让墙钟**根本无法**区分两者。
+  //   也就是说这条测试**从设计上就不可能可靠**：无论阈值取 6 还是 12，
+  //   它都不是在测复杂度，是在测「这次 GC 有没有撞上」。
+  //
+  // **第三版（当前）**：测一个**确定性的语义属性** ——
+  //   引号内的长串必须被替换成 `<str>`，所以「同一逻辑内容、不同 padding 长度」
+  //   必须得到**同一个签名**。这个断言没有时间、没有阈值、跑一万次结果一样。
+  //   它守的才是 `stripLongStrings` 存在的理由：novelty 不能因为 padding 长度而变。
+  //   （实测：200 与 6400 字符 → digest 都是 `81baba1b8c65`；未修复时二者不同。）
   const mk = (n) => 'cd "' + 'x'.repeat(n) + '" && echo done';
-  const time = (cmd) => {
-    for (let i = 0; i < 50; i++) normalizeBash(cmd);   // 预热
-    const t0 = process.hrtime.bigint();
-    for (let i = 0; i < 300; i++) normalizeBash(cmd);
-    return Number(process.hrtime.bigint() - t0) / 1e6;
-  };
-  const small = time(mk(200));
-  const large = time(mk(6400));
-  // 32 倍长度。线性会到 ~32 倍，平方会到 ~1000 倍；给足余量到 6 倍。
-  assert.ok(large < small * 6,
-    '长度 32 倍但耗时 ' + (large / small).toFixed(1) + ' 倍——退化成 O(n²) 了');
+  const a = normalizeBash(mk(200));
+  const b = normalizeBash(mk(6400));
+  assert.equal(b.digest, a.digest,
+    `引号内 200 与 6400 字符应得到同一签名（长串被替换成 <str>），实际 `
+    + `${a.digest} vs ${b.digest} —— novelty 会因为 padding 长度而变`);
+  assert.equal(b.verb, a.verb);
+  // 反向：引号**外**的长文本不是字符串字面量，**不该**被替换掉。
+  // 这条防的是「为了修上一条而把替换范围放大」——那会让两段真的不同的命令同签名。
+  const o1 = normalizeBash('echo ' + 'x'.repeat(200) + ' done');
+  const o2 = normalizeBash('echo ' + 'x'.repeat(6400) + ' done');
+  assert.notEqual(o1.digest, o2.digest,
+    '引号外的长文本不是字符串字面量，不该被归一化掉 —— 否则真实不同的命令会同签名');
 });
 test('normalizeBash 对未闭合引号不吞后续内容', () => {
   const r = normalizeBash('echo "unclosed && ls -la');
