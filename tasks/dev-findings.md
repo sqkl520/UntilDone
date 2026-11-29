@@ -4528,3 +4528,34 @@ node --test scripts/   → tests 2080 / pass 2073 / fail 5  （两次）
   还没有对到可以直接动手的程度**。而「论据数字不可复算」正是理解漂移的成因 ——
   它让每一条 finding 的前提都可能已经过期，而没人知道。
 - 建议归属：下一个改动轮的第一件事。
+
+### DF-110 [open] 本机 `~/.claude/projects` 里 174 个目录有 **135 个是测试/Sandbox 残留**，守护进程每轮都在扫它们
+
+- 发现于：2026-11-29 重启守护进程后看 `watch.log`，发现扫描列表里全是
+  `scan:C--Users-Administrator-AppData-Local-Temp*` 这类临时项目
+- 实测（只读清点，未删任何东西）：
+  ```
+  总项目目录: 174
+  临时类（temp / tmp / probe / test / sandbox / ow-）: 135   ← 77.6%
+  其中含 transcript 的：
+    C--Users-Administrator-AppData-Local-Temp-acpprobe        120 个 .jsonl
+    C--Users-Administrator-AppData-Local-Temp                   35 个
+    C--Users-ADMINI-1-AppData-Local-Temp-ow-audit-proj           7 个
+    C--Users-Administrator-AppData-Local-Temp-cctest             3 个
+    …其余十余个各 1–2 个
+  ```
+- 代价（实测，不是估算）：
+  - 首轮长 tick 里 `asked=78860ms` —— **78.8 秒**，其中相当部分是这些残留的 transcript。
+  - `asked` 扫描的判定（`lastTextIsQuestion` 等）对 Temp 目录里的对话没有意义，
+    却与真实项目同等对待。
+  - 它同时让 DF-054/DF-106 那类「tick 太长 → 心跳过期 → 判卡住」更容易发生。
+- **为什么这不只是「用户的目录脏了」**：
+  这些目录是**本仓自己的测试与 agent 探针**造出来的（名字里就带着
+  `probe` / `cctest` / `ow-audit-proj` / `stranger-project`），
+  而造它们的代码路径**没有清理**。一个测试在 `~/.claude/projects` 留下 120 份
+  transcript 而不自知，这本身就是本仓「自己污染自己的观测面」的形态。
+- 未施工的两个方向（需要用户定，因为涉及删真实目录）：
+  1. 清理由本仓测试造出的目录（需要先能**证明**是测试造的，不能凭名字猜）；
+  2. 让 `scanAll` / `scan-sessions` 有一个显式的排除集（目前没有），
+     并且**这个排除集不能靠路径猜测** —— 那会把用户真的在 Temp 下工作的项目也排掉。
+- 建议归属：独立任务。**它不阻塞任何东西，但它在持续放大 DF-054 的发生概率。**
