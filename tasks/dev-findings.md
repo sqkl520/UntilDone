@@ -4670,3 +4670,40 @@ node --test scripts/   → tests 2080 / pass 2073 / fail 5  （两次）
   那是**真的放松了判据** —— 两种状态都只要求「说了点什么」。发现后改成按环境分支，
   每个分支的断言都比原来更具体。
 - 建议归属：已完成。
+
+### DF-115 [fixed] 硬门的私有路径判据问错了问题：`git check-ignore tasks/runs` ≠ 「里面的东西会不会被提交」
+
+- 发现于：2026-11-29 做 DF-107 时硬门报了 9 项，其中 2 项是**既有**的
+  （HEAD 上就有，只是被别的噪声盖住了）
+- 现象：
+  ```
+  [tasks/runs] 私有路径未在 .gitignore 中排除，可能被误提交
+  [tasks/runs/ow-entry-sym-G93IlE] 空目录不会被 git 跟踪，clone 后会消失
+  ```
+- 第一个的根因（本条的要点）：
+  - `.gitignore` 写的是 `tasks/runs/*`（glob，忽略**子项**）。
+  - 旧判据 `isGitignored('tasks/runs')` 只做**字面 / 前缀**匹配，于是判 false。
+  - 实测 git 自己的答案却是分裂的：
+    ```
+    git check-ignore -q tasks/runs                 → 退出 1（不忽略）
+    git check-ignore -q tasks/runs/deep/x.json     → 退出 0（忽略）
+    ```
+  - 也就是说：**目录名本身不算被忽略，但里面任何东西都进不了仓库**。
+    而「私有路径」这条规矩的目的正是后者 —— **判据问错了问题**。
+- 为什么不能简单把 `.gitignore` 改成 `tasks/runs/`：
+  那条会把**目录本身**排除，Git 就不再列它，`!tasks/runs/.gitkeep` 也救不回来
+  （gitignore(5) 的硬限制）。本仓 `.gitignore` 的注释里已有 2026-11-29 的实测记录。
+  **所以 `.gitignore` 是对的，判据太窄。**
+- 修法：`gitIgnoresPrivateDir(p)` —— 探针一个目录内的真实子路径（`<dir>/.probe`）
+  去问 git。用不存在也没关系（`--no-index` 只做规则匹配，不看盘上有没有）。
+- **一个我中途犯的错**：第一版我加了 `tasks/runs/` 这条规则想「让目录本身被忽略」，
+  结果 `git check-ignore -q tasks/runs/.gitkeep` 也变成忽略了 —— `.gitkeep` 反而加不进去。
+  这正是原注释警告的那个陷阱，我自己踩了一遍。已回退。
+- 负向验证：删掉两条 gitignore 规则 → 硬门红（且 `.gitignore` 自身的健全性检查也红）；
+  还原后绿。
+- 第二个（空目录）：`tasks/runs/ow-entry-sym-*` 是**符号链接测试的残留**，
+  其中一个还含一个**悬空链接**（`scripts-link -> /d/Projects/Overwatch/scripts`，
+  POSIX 路径在 Windows 上无效）。已删。
+- 附带：补上 `tasks/runs/.gitkeep` —— `.gitignore` 早就写了 `!tasks/runs/.gitkeep`
+  承诺它，但文件一直不存在（规则指向一个不存在的文件，是「写了约束没有对象」的又一例）。
+- 建议归属：已完成。

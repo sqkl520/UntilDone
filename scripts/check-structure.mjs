@@ -401,10 +401,58 @@ function checkPrivatePaths() {
     // 它必须被忽略」的规则，不是「你必须建它」。缺了合法 —— 但缺的每一条都要说出来，
     // 否则「4 条私有路径全部合规」与「4 条里有 3 条根本不在盘上」在屏幕上同形。
     if (!optionalPath(full, 'privatePaths', `私有路径 ${p} 不存在，跳过它的 gitignore 判定`)) continue;
-    if (!isGitignored(p)) {
+    // **判据换成问 git**（DF-115，2026-11-29）。
+    //
+    // 旧判据 `isGitignored(p)` 只做**字面 / 前缀**匹配，不展开 glob（那个函数自己的
+    // 注释 :253 已经承认了这一点，但只修了 `gitPublishableRootFiles()`，这里没跟上）。
+    // 于是 `.gitignore` 写 `tasks/runs/*` 时它判 false —— 而那条规则**确实**忽略了
+    // 目录内的一切。实测：`tasks/runs` 被报「未在 .gitignore 中排除」，硬门红，
+    // 但 `git check-ignore tasks/runs/x` 明确退出 0。
+    //
+    // 为什么 `.gitignore` 不能改回 `tasks/runs/`：那条写法会把**目录本身**排除，
+    // Git 就不再列它，后面的 `!tasks/runs/.gitkeep` 也无法把它救回来
+    // （gitignore(5) 的硬限制，见 `.gitignore:6-11` 的实测记录）。
+    // 也就是说 **`.gitignore` 是对的，判据太窄**。
+    //
+    // `git check-ignore --no-index` 问的是 git 自己的结论，glob / 取反 / 目录规则
+    // 全由它处理 —— 这正是「会不会被误提交」这个问题的唯一权威答案。
+    // 非 git 仓库时退回旧判据（解压出来的发布包没有 git，但那时也没有误提交风险）。
+    const ignored = gitIgnoresPrivateDir(p);
+    const ok = ignored === null ? isGitignored(p) : ignored;
+    if (!ok) {
       fail(p, `私有路径未在 .gitignore 中排除，可能被误提交`);
     }
   }
+}
+
+/** 问 git：**这个私有目录里的内容**会不会被误提交。返回 `true/false`；
+ *  不是 git 仓库或 git 不可用时返回 `null`。
+ *
+ *  ## 为什么不直接 `git check-ignore <目录>`（DF-115，2026-11-29）
+ *
+ *  因为 `.gitignore` 写的是 `tasks/runs/*`（glob，忽略**子项**），
+ *  而 `git check-ignore tasks/runs` 问的是「**目录本身**算不算被忽略」——
+ *  它退出 1。两条命令问的不是同一件事，而我要的是**前者**：
+ *  私有路径这条规矩的目的是「里面的东西别被 `git add -A` 带进去」，
+ *  不是「这个目录名要出现在 .gitignore 的忽略集里」。
+ *
+ *  实测（本机，2026-11-29）：`.gitignore` 只有 `tasks/runs/*` 时
+ *    `git check-ignore -q tasks/runs`                    → 1（不忽略）
+ *    `git check-ignore -q tasks/runs/deep/x.json`        → 0（忽略）
+ *  旧判据 `isGitignored('tasks/runs')` 于是报红，硬门说「私有路径未排除」——
+ *  而**里面任何东西都进不了仓库**。那是判据问错了问题。
+ *
+ *  修法：探针一个目录内的**真实子路径**（`<dir>/.probe`）去问 git。
+ *  用不存在也没关系 —— `--no-index` 只做规则匹配，不看盘上有没有。 */
+function gitIgnoresPrivateDir(p) {
+  const probe = p.replace(/[\/]+$/, '') + '/.probe';
+  const r = spawnSync('git', ['check-ignore', '--no-index', '-q', probe], {
+    cwd: ROOT, encoding: 'utf8', timeout: 10000,
+  });
+  if (r.error || r.status === null) return null;
+  if (r.status === 0) return true;    // 子路径被忽略 = 目录里的东西进不了仓库
+  if (r.status === 1) return false;
+  return null;                        // 2 = 用法错误；128 = 不是 git 仓库
 }
 
 // ── 检查 3：.gitignore 不得排除产品本体 ───────────────────────────────
@@ -1493,6 +1541,9 @@ const SANDBOX_ARGS = {
   // 「连一次命名管道」，那条冷路径不该由结构门承担，更不该对真实 PID 发信号）。
   // `writeProcWitness` 写到沙箱（`_sandbox` 由探针注入），不碰真实数据目录。
   procWitnessPath: '["/nonexistent"]', readProcWitness: '["/nonexistent"]',
+  // DF-107：`readProcWitnessDetailed` 是纯读，传不存在的目录 → `state:'missing'`，
+  // 不发探针、不碰真实数据目录。
+  readProcWitnessDetailed: '["/nonexistent"]',
   processStartedAt: '[]', judgeProcess: '[null]',
   // DF-101：`checkSingleton` 读见证 + 可能探一次端点。传不存在的目录 → 没有见证 →
   // 走「首次运行」分支，**不发探针、不读真实数据目录**。
@@ -1747,7 +1798,7 @@ function checkUnregisteredExports() {
   // `judgeProcess` 进 PROBE_ARGS 但不传见证 → 走 unverified 分支，**不发探针**
   // （否则每跑一次结构门要真连一次命名管道，且这条冷路径的代价不该由硬门承担）。
   // `PROC_TOLERANCE_MS` 与 `BEAT_TIMEOUT_MS` 是数字，不是函数 —— checkArgs 调不动它们。
-  'procWitnessPath', 'writeProcWitness', 'readProcWitness', 'processStartedAt',
+  'procWitnessPath', 'writeProcWitness', 'readProcWitness', 'readProcWitnessDetailed', 'processStartedAt',
   'judgeProcess', 'PROC_TOLERANCE_MS',
   // DF-092 / DF-091（2026-11-24）：判活从 spawn 换成命名管道之后新增的三个导出。
   // `pidIsAlive` 与 `probeFailureReason` 已进 PROBE_ARGS 实际调用；

@@ -32,7 +32,7 @@ import {
   pidIsAlive, probeFailureReason, BEAT_TIMEOUT_MS,
   requestIdTime, lastTimelineStateTime, resolveJobEventTime, BLOCKED_MAX_AGE,
   readLogHealth, logHealthPath, LOG_HEALTH_FILE,
-  convergeBySession, runAskedScanInChild, checkSingleton,
+  convergeBySession, runAskedScanInChild, checkSingleton, readProcWitnessDetailed,
 } from './watch.mjs';
 import {
   makeNonce, livenessEndpoint, startLivenessServer, probeLiveness, parseBeatFrame, stateOfErrorCode,
@@ -2749,6 +2749,74 @@ test('DF-101：空目录（首次运行）→ 放行', async () => {
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+// ── DF-107：判活见证写不出来时，不许静默 ──────────────────────────────
+//
+// DF-092 把判活**全部**押在 `proc.json` 上（nonce/endpoint 是唯一入口）。
+// 而写它的那条路原来**两个调用点都丢弃返回值**：
+// 把 proc.json 做成目录后，`runTick` 返回 `errors: 0`、日志 5 行里 0 行提 proc。
+// 也就是说，判活的依据写不出来，而没有任何人知道。
+
+test('DF-107：proc.json 写不进时，runTick 必须报 ERROR 并进 errors，不许静默', async () => {
+  const dir = tmp();
+  try {
+    // 把 proc.json 建成目录：writeFileSync 会 EISDIR
+    mkdirSync(join(dir, 'proc.json'), { recursive: true });
+    writeFileSync(join(dir, 'state.json'), JSON.stringify({ version: 1 }));
+    const logs = [];
+    const log = {
+      info: (m) => logs.push(['INFO', m]),
+      warn: (m) => logs.push(['WARN', m]),
+      error: (m) => logs.push(['ERROR', m]),
+    };
+    const s = await runTick({
+      dir, dryRun: true, logger: log,
+      notifier: async () => {}, classify: () => null, observations: null,
+    });
+    assert.ok((s.errors || []).length >= 1,
+      '见证写失败必须进 summary.errors —— 原来这里是 0 条');
+    assert.ok(logs.some(([lvl, m]) => lvl === 'ERROR' && /proc-witness-write-failed/.test(m)),
+      `必须有 ERROR 日志指出见证写失败，实际日志：${JSON.stringify(logs.map((l) => l[1].slice(0, 60)))}`);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('DF-107：readProcWitnessDetailed 必须分开「不存在」与「读不出 / 坏掉」', () => {
+  const dir = tmp();
+  try {
+    // ① 不存在 → missing
+    assert.equal(readProcWitnessDetailed(dir).state, 'missing',
+      '没有文件时是 missing —— 那是「首次运行 / --once」，不是故障');
+
+    // ② 建成目录 → unreadable（**这是故障**，不是「没有」）
+    mkdirSync(join(dir, 'proc.json'), { recursive: true });
+    const u = readProcWitnessDetailed(dir);
+    assert.equal(u.state, 'unreadable', `建成目录应判 unreadable，实际 ${u.state}`);
+    assert.equal(u.code, 'EISDIR');
+    rmSync(join(dir, 'proc.json'), { recursive: true, force: true });
+
+    // ③ 写坏 JSON → corrupt
+    writeFileSync(join(dir, 'proc.json'), '{ not json');
+    const c = readProcWitnessDetailed(dir);
+    assert.equal(c.state, 'corrupt', `坏 JSON 应判 corrupt，实际 ${c.state}`);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('DF-107：--health 读到「见证读不出」时，不许说成「没有见证」', async () => {
+  const dir = tmp();
+  try {
+    mkdirSync(join(dir, 'proc.json'), { recursive: true });
+    const old = new Date(Date.now() - 3 * 3600e3).toISOString();
+    const ws = readProcWitnessDetailed(dir);
+    const r = await healthCheck({ lastJobsScanAt: old, lastProbeAt: old },
+      { nowMs: Date.now(), procWitness: ws.witness, procWitnessState: ws });
+    assert.equal(r.process.verdict, 'unverified', '读不出 = 判不了，不许说成 gone');
+    assert.equal(r.process.alive, null);
+    assert.match(r.process.reason, /读不出/,
+      `理由要说「读不出来」，不许沿用「没有见证」那句话：\n${r.process.reason}`);
+    assert.match(r.process.reason, /不要直接重启/,
+      '处置要说清「先查占用，不要直接重启」——重启会掩盖它是怎么写坏的');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('DF-101：端点应答了但 nonce 不符（PID 被复用）→ 放行', async () => {
   const dir = tmp();
   try {
@@ -3203,10 +3271,31 @@ test('缺陷3：pruneNotified 按 lastSeenAt 计时，老但仍在被看到的�
 
 test('空收件箱 + 守护进程没在跑 → 文案要说明「这个空不可信」并给替代命令', () => {
   const src = readFileSync(join(import.meta.dirname, 'watch.mjs'), 'utf8');
-  // 判据必须复用 healthCheck，不许另写一份「守护进程在不在工作」
-  // （DF-028 之后这次调用还多了 procWitness —— 但那是同一个判据的输入，不是第二份判据）
-  assert.match(src, /healthCheck\(state, \{ nowMs: Date\.now\(\), logHealth: readLogHealth\(dir\), procWitness: readProcWitness\(dir\) \}\)/,
-    '「在不在工作」只能有一个答案来源 —— 复用 --health 的判据');
+  // 判据必须复用 healthCheck，不许另写一份「守护进程在不在工作」。
+  //
+  // 这条原来钉的是**一整行参数的字面形状**：
+  //   `/healthCheck\(state, \{ nowMs: Date\.now\(\), logHealth: ... procWitness: readProcWitness\(dir\) \}\)/`
+  // 于是我只是把参数拆成多行（DF-107 要在中间传 `procWitnessState`），它就红了 ——
+  // 而**判据一次都没被违反**。这正是 DF-090 记过的那类：
+  // 正则的形状决定了代码必须怎么写，而不是它必须做什么。
+  //
+  // 现在钉两件**语义**，并且**锚在 `--inbox` 那一段**：
+  //   ① 那一段里有一段 `healthCheck(state, {` 调用（参数怎么排、跨几行都不管）；
+  //   ② 那段里传了 `procWitness` —— 不传的话进程层永远不会说话，
+  //      「复用同一个判据」就只是复用了半条。
+  //
+  // **为什么必须锚定位置**：第一版我只写了 `/healthCheck\(state,\s*\{...\)/`，
+  // 它会匹配到**文件里第一处**（`--health` 那一段）—— 于是我把 `--inbox` 那处的
+  // `procWitness` 删掉做负向验证时，测试**照样绿**。又是一次 DF-096 式假绿。
+  //
+  // 锚点选 `const items = buildInbox(`（那个**调用**），不是 `buildInbox(`
+  // —— 后者第一次出现在**函数定义**处，往后 4900 字符才到 `--inbox`。
+  const inboxAt = src.indexOf('const items = buildInbox(');
+  assert.ok(inboxAt > 0, '找不到 --inbox 里那次 buildInbox 调用，这条断言本身要更新');
+  const inboxBlock = src.slice(inboxAt, inboxAt + 1500);
+  const m = inboxBlock.match(/healthCheck\(state,\s*\{[\s\S]{0,400}?\}\s*\)/);
+  assert.ok(m, '「在不在工作」只能有一个答案来源 —— --inbox 必须复用 healthCheck 判据');
+  assert.match(m[0], /procWitness/, '复用判据时必须把见证传进去，否则进程层不会说话');
   assert.match(src, /这个「空」不可信/, '必须直说这个空不可信，而不是并列提一句「也可能是」');
   assert.match(src, /node scripts\/scan-sessions\.mjs --days 1/,
     '必须给出拿到真实状态的替代命令');

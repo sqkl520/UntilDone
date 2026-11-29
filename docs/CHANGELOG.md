@@ -21,7 +21,48 @@
 
 ---
 
-## [Unreleased] - 2026-11-29 CI 四条红：四条都依赖本机环境 / 测不出目标；顺带补上「无扩展名文件从不被扫」的缺口（DF-111 / DF-112 / DF-113 / DF-114）
+## [Unreleased] - 2026-11-29 判活见证写不出来时不再静默；私有路径判据改成问 git（DF-107 / DF-115）
+
+### DF-107：`proc.json` 写失败是静默的，而判活**全部**押在它上面
+
+`writeProcWitness` 写失败时只 `return { ok:false, ... }`，而**两个调用点都丢弃返回值**。
+实测（把 `proc.json` 做成目录）：`runTick({dryRun:true})` 返回 `errors: 0`，
+日志 5 行里 0 行提 proc，而 `proc.json` 仍是目录。
+
+风险在于 DF-092 之后判活的**唯一入口**就是它里面的 nonce/endpoint。
+它写不出来时，`--health` 会拿一份过期或缺失的见证做判定 —— 正是 DF-028 要消灭的形态。
+
+- `claimOwnership` 现在返回 `{ proc, ownerWriteError }`；`runTick` 消费它，
+  写失败时记 ERROR 并进 `summary.errors`（**不打断这一轮** —— 见证是判活的依据，
+  不是这一轮要不要发通知的依据）。
+- 新增 `readProcWitnessDetailed()`，把「不存在 / 读不出 / 坏掉」分开：
+  `readProcWitness` 把它们全折成 `null`，于是 `--health` 对「文件在但被占用读不出」
+  也说「没有进程见证（proc.json 缺失）」—— 指错了方向，处置该是查占用而不是重启。
+- 测试 3 条，负向验证三处回退 → 三条全红。
+
+### DF-115：私有路径判据问错了问题
+
+硬门报 `[tasks/runs] 私有路径未在 .gitignore 中排除`，但 git 自己的答案是分裂的：
+```
+git check-ignore -q tasks/runs               → 退出 1（不忽略）
+git check-ignore -q tasks/runs/deep/x.json   → 退出 0（忽略）
+```
+目录名本身不算被忽略，但里面**任何东西**都进不了仓库 —— 而「私有路径」这条规矩的
+目的正是后者。旧判据 `isGitignored` 只做字面/前缀匹配，问的是前者。
+
+`.gitignore` 不能改成 `tasks/runs/`：那会排除目录本身，`!tasks/runs/.gitkeep`
+就救不回来（gitignore(5) 的硬限制，本仓注释里已有实测记录）。**规则是对的，判据太窄。**
+
+修法：探针目录内的真实子路径（`<dir>/.probe`）去问 `git check-ignore`。
+
+**一个中途的错误**：第一版我加了 `tasks/runs/` 规则想让目录本身被忽略，结果
+`.gitkeep` 也变成被忽略、反而加不进去 —— 正是原注释警告的陷阱，我自己踩了一遍。
+
+附带：补上 `tasks/runs/.gitkeep`（`.gitignore` 早写了 `!tasks/runs/.gitkeep` 承诺它，
+但文件一直不存在）；删掉 `tasks/runs/ow-entry-sym-*` 两个符号链接测试残留
+（其中一个含悬空链接 `scripts-link -> /d/Projects/Overwatch/scripts`）。
+
+---
 
 CI run 46246299891 有 4 条红。**没有一条是「CI 环境特殊」** ——
 四条都是夹具把本机状态当成了判据的一部分，或判据测不出它声称的属性。

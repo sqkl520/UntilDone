@@ -1,0 +1,4 @@
+# 这个文件存在的唯一目的：让 tasks/runs/ 在 clone 后仍然存在。
+#
+# 里面的内容是运行台账（会话 ID、本机路径），**不入库** —— 见 .gitignore。
+# 删掉它会让硬门报「空目录 clone 后会消失」（checkEmptyDirs）。

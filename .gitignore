@@ -5,10 +5,19 @@ CLAUDE.local.md
 local/
 
 # ── 运行台账：由主线程写入，可能含会话 ID 与本机路径 ──
-# 用 `tasks/runs/*` 而不是 `tasks/runs/`：后者把目录本身排除了，
-# Git 不再列它，下一行的 `!` 就救不回 `.gitkeep`（gitignore(5) 的硬限制）。
+#
+# `tasks/runs/*` 忽略目录内的**一切**（含以后新建的子目录），
+# `!tasks/runs/.gitkeep` 把占位文件放回来 —— **顺序很重要**，取反在后。
+#
+# **不要写成 `tasks/runs/`**：那条会把目录本身排除，Git 不再列它，
+# 下一行的 `!` 也无法把 `.gitkeep` 救回来（gitignore(5) 的硬限制）。
 # 实测 2026-11-29：旧写法下 `git add --dry-run tasks/runs/.gitkeep` 报
-# "The following paths are ignored"，改成 `*` 后能正常加入。
+# "The following paths are ignored"。
+#
+# 副作用（如实记下）：只写 `/*` 时 `git check-ignore tasks/runs`（不带尾斜杠）
+# 退出 1，即「目录本身不算被忽略」—— 那是 glob 的语义，不是漏配。
+# 硬门的私有路径判定因此不能用 `git check-ignore <路径>` 直接问（DF-115），
+# 它改问「目录里**有东西**会不会被提交」，那才是「误提交」这个问题本身。
 tasks/runs/*
 !tasks/runs/.gitkeep
 

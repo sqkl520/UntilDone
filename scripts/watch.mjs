@@ -302,6 +302,50 @@ export function readProcWitness(stateDir) {
   } catch { return null; }
 }
 
+/** 读见证**连同它的故障原因**（DF-107）。
+ *
+ *  `readProcWitness` 把所有失败折成 `null`，于是三种完全不同的情况在
+ *  `--health` 眼里同形：
+ *    · 文件不存在（`--once` 从没写过 / 目录被删）→ 判不了，合理；
+ *    · 文件在但读不出（EPERM/EBUSY/被杀软锁住）→ **这是故障**，不是「没有」；
+ *    · 文件在但是坏的 JSON → 上次写了一半（非原子写 / 磁盘满）。
+ *  它们的处置不同（前者重启，中间两个先查占用），而 `null` 让它们一模一样。
+ *
+ *  这个函数返回 `{ witness, state, code, detail }`：
+ *    state = 'ok' | 'missing' | 'unreadable' | 'corrupt'
+ *
+ *  **为什么现在必须加**：DF-107 说明「写不进 proc.json」是静默的。写入侧已经
+ *  改成会报错进 `summary.errors` 了，但如果**读的一侧**仍然把「读不出」说成
+ *  「没有」，那 `--health` 还是会拿一句「旧版本写的 proc.json」解释一切。 */
+export function readProcWitnessDetailed(stateDir) {
+  const target = asPath(stateDir);
+  if (!target) return { witness: null, state: 'missing', code: null, detail: 'stateDir 不是字符串' };
+  const p = procWitnessPath(target);
+  let raw;
+  try {
+    raw = readFileSync(p, 'utf8');
+  } catch (e) {
+    const code = (e && e.code) || null;
+    // ENOENT/ENOTDIR = 真的是「没有」（首次运行 / --once / 目录被删）
+    const missing = code === 'ENOENT' || code === 'ENOTDIR';
+    return {
+      witness: null,
+      state: missing ? 'missing' : 'unreadable',
+      code,
+      detail: missing ? '见证文件不存在' : `见证文件存在但读不出：${(e && e.message) || e}`,
+    };
+  }
+  try {
+    const j = JSON.parse(raw);
+    if (!j || typeof j !== 'object') {
+      return { witness: null, state: 'corrupt', code: null, detail: '见证文件不是一个 JSON 对象' };
+    }
+    return { witness: j, state: 'ok', code: null, detail: '' };
+  } catch (e) {
+    return { witness: null, state: 'corrupt', code: null, detail: `见证文件不是合法 JSON：${(e && e.message) || e}` };
+  }
+}
+
 /** 判据容差。**它不再是主判据，只是第二道交叉核对**（DF-092）。
  *
  *  改法之前的语义：拿 `Get-Process().StartTime` 与见证里的 `startedAt` 比，差不超过
@@ -537,16 +581,22 @@ export function claimOwnership(stateDir, repoPath, { nowMs = Date.now(), livenes
   // 本进程已经声明过同一个仓库 → 落盘没有新信息。仍要写进程见证（它可能被删了）。
   const unchanged = !conflict && prev && prev.repo === me && prev.pid === pid && prev.startedAt === startedAt;
   if (unchanged) {
-    writeProcWitness(stateDir, { pid, startedAt, nowMs, nonce: liveNonce, endpoint: liveEndpoint, listenError: liveError });
-    return { owner: prev, previous: prev, conflict, written: false };
+    const proc = writeProcWitness(stateDir, { pid, startedAt, nowMs, nonce: liveNonce, endpoint: liveEndpoint, listenError: liveError });
+    return { owner: prev, previous: prev, conflict, written: false, proc };
   }
 
+  // owner.json 写失败**要留痕**（DF-107）。它是元数据，不该杀死一轮 tick，
+  // 但静默吞掉与「写成功了」在日志上同形 —— 而 owner.json 的用途正是
+  // 「让人一眼看到这个目录现在归哪个进程」，它悄悄没写就等于这个用途消失了。
+  let ownerWriteError = null;
   try {
     mkdirSync(String(stateDir), { recursive: true });
     writeFileSync(ownerPath(stateDir), JSON.stringify(record, null, 2) + '\n', 'utf8');
-  } catch { /* 写不了也继续跑，这只是元数据 */ }
-  writeProcWitness(stateDir, { pid, startedAt, nowMs, nonce: liveNonce, endpoint: liveEndpoint, listenError: liveError });
-  return { owner: record, previous: prev, conflict, written: true };
+  } catch (e) {
+    ownerWriteError = (e && e.message) || String(e);
+  }
+  const proc = writeProcWitness(stateDir, { pid, startedAt, nowMs, nonce: liveNonce, endpoint: liveEndpoint, listenError: liveError });
+  return { owner: record, previous: prev, conflict, written: true, proc, ownerWriteError };
 }
 
 /** 单例守卫：确认「这个状态目录已经有一个活着的守护进程」了吗（DF-101）。
@@ -2660,6 +2710,34 @@ export async function runTick({
   const { state, corrupt } = loadState(stateDir, { logger: log, nowMs });
   const summary = { ran: [], sent: [], suppressed: [], failed: [], already: 0, corrupt, timings: {} };
 
+  // 为什么这条特别要紧：DF-092 把判活**全部**押在 `proc.json` 上
+  // （`proc-liveness.mjs` 文件头：nonce/endpoint 是唯一入口）。它写不出来时，
+  // `--health` 会拿**一份过期或缺失的见证**做判定 —— 那正是 DF-028 当年要消灭的形态：
+  // 判据说得头头是道，而它依据的事实根本不存在。
+  //
+  // 处置分两级（与 `state-lost` 同一套原则：监控坏了的第一反应不该是「干脆不监控」）：
+  //   · **记 ERROR + 进 `summary.errors`** —— 让它在日志与 tick 汇总里可见；
+  //   · **不打断这一轮** —— 见证是判活的依据，不是这一轮要不要发通知的依据。
+  //
+  // **注意位置**：这里在 `const summary = {...}` 之后。第一版放早了 78 行，
+  // 一跑就是 `ReferenceError: Cannot access 'summary' before initialization` ——
+  // 探针当场抓到，也正是这条改动要证明的事（不会被静默吞掉）。
+  if (claim.proc && claim.proc.ok === false) {
+    const why = claim.proc.error || '未知原因';
+    const msg = `proc-witness-write-failed: 判活见证写不进 ${claim.proc.path}`
+      + `（${why}）—— 这次没能留下 nonce/endpoint，--health 会拿**旧见证**判活，`
+      + '那是「判得准但依据已过期」的形态。常见原因：文件被占用（EPERM/EBUSY）、'
+      + '杀软扫描窗口、或该路径被建成了目录（EISDIR）。';
+    if (log) log.error(msg);
+    summary.errors = [...(summary.errors || []), new Error(msg)];
+  }
+  if (claim.ownerWriteError) {
+    const msg = `owner-json-write-failed: ${claim.ownerWriteError}`
+      + ' —— owner.json 是「这个目录现在归哪个进程」的元数据，写不进去时那一层信息就消失了。';
+    if (log && typeof log.warn === 'function') log.warn(msg);
+  }
+
+
   // 「这一轮**正在跑**」的显式标记（DF-102）。
   //
   // 为什么需要它：`lastJobsScanAt` 只在这轮**结束时**才推进，而一轮可能要
@@ -3256,7 +3334,7 @@ export const HEALTH_PERIODS = Object.freeze({
  *  `judge` 只能是异步的（`judgeProcess` 默认就是）—— 传同步函数会在 `await` 时被
  *  当成普通值，仍然是对的（`await` 一个非 Promise 是合法的），所以注入假判据的测试
  *  不必跟着改成 async。 */
-export async function healthCheck(state, { nowMs = Date.now(), periods = HEALTH_PERIODS, logHealth = undefined, procWitness = undefined, judge = judgeProcess } = {}) {
+export async function healthCheck(state, { nowMs = Date.now(), periods = HEALTH_PERIODS, logHealth = undefined, procWitness = undefined, procWitnessState = undefined, judge = judgeProcess } = {}) {
   const layers = [];
   const reasons = [];
   // 「这一轮正在进行中」的产物：tick 开头写的标记（DF-102）。
@@ -3374,6 +3452,24 @@ export async function healthCheck(state, { nowMs = Date.now(), periods = HEALTH_
   let processVerdict;
   if (reasons.length > 0 && procWitness !== undefined) {
     processVerdict = await judge(procWitness, { nowMs });
+    // **见证读不出 ≠ 见证不存在**（DF-107）。`readProcWitness` 把两者折成 null，
+    // 而 `judgeProcess(null)` 的回答是「没有进程见证（proc.json 缺失…）」——
+    // 对「文件在、但被占用读不出」来说，这句话是错的，而且它会把处置引向
+    // 「重启」（实际该先查占用 / 杀软 / 磁盘）。
+    //
+    // 调用方知道更多时（传了 `procWitnessState`），这里把那层信息盖上去。
+    if (procWitnessState && procWitnessState.state !== 'ok' && procWitnessState.state !== 'missing') {
+      processVerdict = {
+        ...processVerdict,
+        verdict: 'unverified',
+        alive: null,
+        reason: `${procWitnessState.detail} —— 这不是「没有见证」，是**见证读不出来**，`
+          + '所以判不了死活。先查文件占用（EPERM/EBUSY）、杀软扫描窗口、磁盘空间，'
+          + '不要直接重启：重启会掩盖它是怎么写坏的。',
+        witnessState: procWitnessState.state,
+        witnessCode: procWitnessState.code,
+      };
+    }
     layers.push({ name: 'proc', verdict: processVerdict.verdict, alive: processVerdict.alive, reason: processVerdict.reason });
   }
 
@@ -3559,7 +3655,13 @@ async function main(argv) {
       console.log('无法读取状态文件——守护进程可能从未运行过。');
       process.exit(1);
     }
-    const r = await healthCheck(state, { nowMs: Date.now(), logHealth: readLogHealth(dir), procWitness: readProcWitness(dir) });
+    const witnessState = readProcWitnessDetailed(dir);
+    const r = await healthCheck(state, {
+      nowMs: Date.now(),
+      logHealth: readLogHealth(dir),
+      procWitness: witnessState.witness,
+      procWitnessState: witnessState,
+    });
     if (flags.has('--json')) {
       console.log(JSON.stringify({ generatedAt: new Date().toISOString(), ...r }, null, 2));
     } else {
@@ -3587,7 +3689,13 @@ async function main(argv) {
       if (!items.length) {
         // 复用 `--health` 的同一个判据（`healthCheck`），不另写一份
         // —— 「守护进程在不在工作」这个问题只能有一个答案来源。
-        const h = await healthCheck(state, { nowMs: Date.now(), logHealth: readLogHealth(dir), procWitness: readProcWitness(dir) });
+        const ws = readProcWitnessDetailed(dir);
+        const h = await healthCheck(state, {
+          nowMs: Date.now(),
+          logHealth: readLogHealth(dir),
+          procWitness: ws.witness,
+          procWitnessState: ws,
+        });
         if (h && h.healthy === false) {
           console.log('');
           console.log('↑ 这个「空」不可信：后台监视没有在工作。');
