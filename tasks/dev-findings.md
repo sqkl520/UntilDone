@@ -4629,3 +4629,44 @@ node --test scripts/   → tests 2080 / pass 2073 / fail 5  （两次）
   原样引用了那句路径作例子，硬门当场报 `第 299 行出现本机绝对路径`。
   这是判据生效的最直接证据 —— 它连写它的人都不放过。
 - 建议归属：已完成。
+
+### DF-114 [fixed] `DF-076` 那条「watcher 不健康」测试断言「必定说不健康」，而它依赖的启动器产物被 `.gitignore` 忽略
+
+- 发现于：2026-11-29 CI run 46254429666（DF-111 修完后的第二次 CI）
+- 残留的 1 条红：`DF-076：watcher 不健康时，总结行必须是「没在工作」而不是「前提齐了」`
+- 失败原文：
+  ```
+  合计 114ms … · 0 个项目 / 0 份 transcript —— 前提齐了，可以跑 scan
+  ```
+- 根因链条：
+  ```
+  watcherUnhealthy = watcherInstalled && watcherChecked && healthy === false
+  watcherInstalled = facts.launcherPresent === true
+  launcherPresent = existsSync(launcherPath(REPO))
+  launcherPath(REPO) = <repo>/scripts/install/start-watch.vbs
+  ```
+  而 **`start-watch.vbs` 是生成产物，被 `.gitignore` 明确忽略**（`.gitignore:42-44`，
+  真源是 `.vbs.template`）。于是：
+  - 本机跑过 `install-watcher install` → 产物在 → 判得出 unhealthy → 绿；
+  - CI checkout → 产物**必然**不存在 → `watcherInstalled = false` → 判不出 → 红。
+- **这条断言实际依赖的是「我本机跑过一次安装器」**，与它要验的东西
+  （watcher 不健康时总结别自相矛盾）毫无关系。与 DF-111 是同一类：
+  **夹具把本机状态当成了判据的一部分**。
+- 修法（**不是放松判据**，是让它覆盖两种真实状态）：
+  ```js
+  if (launcherInstalled()) {
+    // 装了：必须说「没在工作」，且绝不许同句说「前提齐了」（DF-068 那句矛盾）
+  } else {
+    // 没装（CI / 新机器，合法状态）：不许说「没在工作」——那是对没装的东西下结论；
+    // 但也不许当成没事发生，必须交代 watcher 那一项的状态
+  }
+  ```
+  `launcherInstalled()` 与产品同一判据（`existsSync(launcherPath)`）。
+- 验证：**两种环境都跑**
+  - 有启动器（本机）：4/4 绿；
+  - 无启动器（`mv` 走产物，模拟 CI checkout）：4/4 绿。
+  这比「只在 CI 上等结果」快一个数量级，而且是确定性的。
+- **一个中途的错误我记下来**：第一版修法我写成 `assert.ok(saysUnhealthy || saysChecked)`，
+  那是**真的放松了判据** —— 两种状态都只要求「说了点什么」。发现后改成按环境分支，
+  每个分支的断言都比原来更具体。
+- 建议归属：已完成。

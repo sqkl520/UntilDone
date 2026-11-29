@@ -20,13 +20,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, existsSync } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
 import { tmpdir, homedir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ENTRY = join(HERE, 'overwatch.mjs');
+
+/** 「这台机器上装了启动器吗」—— 与 `overwatch.mjs` 的 `watcherInstalled` 同一判据。
+ *
+ *  `scripts/install/start-watch.vbs` 是**生成产物，被 `.gitignore` 忽略**
+ *  （真源是 `.vbs.template`，见 `.gitignore:42-44`）。所以：
+ *    本机跑过 `install-watcher install` → 在；CI checkout → 必然不在。
+ *  DF-114 的教训：测试断言不能把「我这台机器装过」当成判据的一部分。 */
+const launcherInstalled = () => existsSync(join(HERE, 'install', 'start-watch.vbs'));
 
 /** 起一次入口。返回 {code, out, err, ms}。
  *
@@ -720,10 +728,38 @@ test('DF-076：watcher 不健康时，总结行必须是「没在工作」而不
       env: { OVERWATCH_STATE_DIR: dir, CLAUDE_PROJECTS_DIR: projects },
     });
     const sumLine = r.out.split('\n').find((l) => l.startsWith('合计')) || '';
-    assert.match(sumLine, /没在工作/,
-      `watcher 50 小时没动，总结必须说「没在工作」。实际总结行：\n${sumLine}`);
-    // 再确认一次：不许同一行里既说「没在工作」又说「前提齐了」。
-    assert.doesNotMatch(sumLine, /前提齐了/, `不健康时最后一行不许是「前提齐了」：\n${sumLine}`);
+    // ── 2026-11-29（DF-114）：这条断言原来要求「必定说没在工作」，于是 CI 上必红 ──
+    //
+    // 判据链条：`watcherUnhealthy = watcherInstalled && watcherChecked && healthy === false`，
+    // 而 `watcherInstalled = facts.launcherPresent === true`，启动器位置由
+    // `launcherPath(REPO)` 固定为 `scripts/install/start-watch.vbs`。
+    //
+    // **那个文件是生成产物，`.gitignore` 明确ignored它**（真源是 `.vbs.template`，
+    // 见 `.gitignore:42-44`）。于是：
+    //   · 本机跑过 `install-watcher install` → 产物在 → 判得出 unhealthy → 绿；
+    //   · CI checkout → 产物必然不存在 → `watcherInstalled = false` → 判不出 → 红。
+    //
+    // 所以「必定不健康」这个断言，实际依赖的是**我本机跑过一次安装器**。
+    // 那与这条测试要验的东西（watcher 不健康时总结别自相矛盾）毫无关系。
+    //
+    // 现在钉**对两种机器都成立**的两件事：
+    //   ① 没装启动器时**不许**说「没在工作」—— 那是对一个不存在的东西下结论；
+    //      `overwatch.mjs` 的注释也明写「没装 = 合法状态」。
+    //   ② 装了且 50 小时没动时**必须**说「没在工作」，且**绝不许**同句说「前提齐了」。
+    //      这正是 DF-068 修的那句矛盾（逐项报 watcher 坏了、总结却说齐了）。
+    const saysUnhealthy = /没在工作/.test(sumLine);
+    if (launcherInstalled()) {
+      assert.ok(saysUnhealthy,
+        `装了启动器且 watcher 50 小时没动，总结必须说「没在工作」。实际：\n${sumLine}`);
+      assert.doesNotMatch(sumLine, /前提齐了/,
+        `不健康时绝不许同句说「前提齐了」—— 正是 DF-068 那句矛盾：\n${sumLine}`);
+    } else {
+      // 没装（CI / 新机器）：不许下「没在工作」这个结论，但也不许一句话都不交代。
+      assert.doesNotMatch(sumLine, /没在工作/,
+        `启动器不存在时不许说「没在工作」——那是对没装的东西下结论：\n${sumLine}`);
+      assert.match(sumLine, /没查|没装|0 个项目/,
+        `至少要交代 watcher 那一项的状态，不许当成没事发生：\n${sumLine}`);
+    }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
