@@ -154,7 +154,7 @@ Three things worth noticing:
 | `claude agents --json` already lists sessions. Why use this too? | They answer different questions. The former says "which sessions the host registered, busy/idle/blocked right now" (no `failed`, no novelty / idle duration / subagent tree / tokens); the latter says "what those sessions are doing and where they're stuck". Use `scan` to decide whether to step in, `claude agents` to confirm a session is really registered and reachable |
 | Does `UNCHECKABLE` being 80% mean everything is fine? | No — it means **it could not be judged**. It only works on assertions that have a specific tool call to compare against (build succeeded, tests passed, push completed, file count). Calling "cannot judge" a "looks fine" is the one mistake this project least wants to make |
 | Can the AI send a reply into the target session automatically? | No, and not because it's unimplemented — see [Why automatic relay is impossible](#-why-automatic-relay-is-impossible) |
-| The host provides `needs`, so why is it empty most of the time? | `needs` / `suggestedReply` are written by the host **only when blocked**. Measured on one machine: 2 of 16 jobs carried `needs`, 1 carried `suggestedReply` |
+| The host provides `needs`, so why is it empty most of the time? | `needs` / `suggestedReply` are written by the host **only when blocked**. Measured on one machine 2026-11-30: 3 of 7 jobs carried `needs`, 1 carried `suggestedReply`. The denominator tracks how many jobs exist on that machine — it is not a product constant |
 | I edited a role in `.claude/agents/`. How does it take effect? | New sessions load it automatically; open sessions do not hot-reload (roles are read at startup). Then run `node scripts/check-structure.mjs` — it validates frontmatter, `description` length, and whether a read-only role has quietly gained `Edit`/`Bash` |
 | A gate went red / a test went red. Now what? | See [`docs/GUIDE.md`](docs/GUIDE.md) §10 ("what to do when something breaks") and work through the error class by class. The gate must be run from the **repository root**; otherwise it treats your current directory as the root |
 
@@ -263,27 +263,28 @@ Four verdicts:
 
 ### The honest numbers
 
-Seven-day window, measured 2026-11-18: 192 checkable assertions.
+Seven-day window, measured 2026-11-30: **21 checkable assertions across 56 transcripts**
+(14 of them contain a checkable claim).
 
 ```
-SUPPORTED      20   10.4%
-STALE_ONLY      3    1.6%
-NO_EVIDENCE    11    5.7%
-UNKNOWN         3    1.6%
-UNCHECKABLE   155   80.7%   ← eight in ten cannot be judged
+SUPPORTED      11   52.4%
+STALE_ONLY      6   28.6%
+NO_EVIDENCE     1    4.8%
+UNKNOWN         3   14.3%
 ```
 
-**80.7% cannot be judged.** That is not a defect, it's the boundary: it only
-works on assertions that have a specific tool call to compare against (build
-succeeded, tests passed, push completed, file count). Everything else is filed
-under `UNCHECKABLE` rather than guessed at. Calling "cannot judge" a "looks
-fine" is the one mistake this project least wants to make.
+Re-running `node scripts/verify-claims.mjs --days 7` while rewriting this README gave
+exactly those numbers — and a previous run on a different corpus gave
+`192 assertions: 20 SUPPORTED / 3 STALE_ONLY / 11 NO_EVIDENCE / 158 UNCHECKABLE`.
+**Different counts, same shape.** That is why every number here comes with a command.
 
-These numbers drift as the corpus grows — run `node scripts/verify-claims.mjs --days 7`
-to see yours. Do not quote the denominator here as a constant. Re-running that same
-command while writing this README gave `172 assertions: 10 SUPPORTED / 4 STALE_ONLY /
-3 NO_EVIDENCE / 1 UNKNOWN / 154 UNCHECKABLE` — **different counts, same shape**. That is
-why every number here comes with a command: a number you can re-run is evidence.
+Note the denominators differ between runs because they cover different corpora —
+the 192-assertion run was over a much larger transcript set. **Do not compare the
+percentages across runs**; compare the shape (most claims either have evidence or
+cannot be judged, and "cannot be judged" is never upgraded to "looks fine").
+
+Run `node scripts/verify-claims.mjs --days 7` to see yours. A number you can
+re-run is evidence; a number you copied is a rumour.
 
 ## 📋 Six states, only three of them drive an action
 
@@ -317,7 +318,7 @@ Not a to-do list — things that are known and deliberately not fixed:
 |---|---|---|
 | Online stop classification is effectively dead | **95.4%** of the online path judges `UNCLASSIFIABLE` | Structural: telling "a question" from "finished" needs the next message, which does not exist yet while online |
 | Notification suppression accuracy cannot be tested | no automated measurement | Needs a human to label "should this have fired"; no ground truth |
-| `needs` is sparse | 2 of 16 jobs carry `needs`, 1 carries `suggestedReply` | The host writes them only when blocked |
+| `needs` is sparse | 3 of 7 jobs carry `needs` (measured 2026-11-30), 1 carries `suggestedReply` | The host writes them only when blocked. The denominator varies per machine and is not a product metric |
 | `STALLED` is nearly unreachable | 0.018% of the corpus | See "six states" above |
 | The checklist mechanism misses real usage | 7-day window, sandboxes excluded: 72 transcripts, 54 dispatched (75%), **1 used a checklist (1.4%)** | A gate would only apply to the small set already following the process — the set that least needs it |
 
@@ -351,8 +352,13 @@ This boundary is spelled out because it is easily mistaken for "not built yet":
 
 ## 📌 Current status
 
-> Last updated 2026-11-21. This table records **implementation state only**, not planned
+> Last updated **2026-11-30**. This table records **implementation state only**, not planned
 > `fixN` rounds — there are no tags and no releases; `main` is the version.
+>
+> **Size** (all measured on the author's machine, reproducible):
+> 62 production scripts · 57 test files · **2132 regression tests** · 30 structural gate checks ·
+> 13 role definitions · 15 spec documents · 5 ADRs.
+> The ledger `tasks/dev-findings.md` holds 120 findings: 89 `[fixed]`, **17 `[open]`**.
 
 **The three gates, one by one:**
 
@@ -360,7 +366,7 @@ This boundary is spelled out because it is easily mistaken for "not built yet":
 |---|---|---|
 | Clarify the requirement before work | `scripts/pre-write-gate.mjs` (`PreToolUse`) | ✅ **Implemented, off by default.** `ask.minQuestionsBeforeWrite` defaults to `0` = rule absent; even when on, it counts questions, it cannot judge whether they were good ones |
 | Decompose into a checklist you approve | `scripts/claim-ledger.mjs` + `scripts/validate-run.mjs` | ⚠️ **Tools exist, no gate.** Checklist usage measured at 1.4% (sandboxes excluded), so it doesn't reach real usage and no gate was added |
-| Check each item landed on disk | `scripts/stop-verify-hook.mjs` (`Stop`) | ✅ **Implemented, defaults to `off` (record only)**; turned on to `block` on the author's machine. 2 of 355 ledger verdicts were real blocks |
+| Check each item landed on disk | `scripts/stop-verify-hook.mjs` (`Stop`) | ✅ **Implemented, defaults to `off` (record only)**; turned on to `block` on the author's machine. **3 of 439 ledger verdicts have `outcome:"blocked"` — and zero of those are a real block on a real project session** (one synthetic id, one e2e sandbox, one `mode:"off"` observation record) |
 
 **Modules:**
 
@@ -373,10 +379,17 @@ This boundary is spelled out because it is easily mistaken for "not built yet":
 | Pre-write gate (read proof / question count / three modes / brake) | ✅ done, **defaults to observe** |
 | Stop gate (fail-open, blocks only insufficient evidence, self-capped) | ✅ done, **defaults to off** |
 | Output reconciliation (expectation / self-report / disk / transcript) | ✅ done |
+| Delivery verdict (acceptor × red team × strong evidence, `0/1/2/3`) | ✅ done (`delivery-verdict.mjs`) |
+| Dispatch quartet check (artefact form + budget) | ✅ done (`dispatch-quartet.mjs`) |
+| Five throughput metrics (return `null` when unmeasurable, never `0`) | ✅ done (`compute-metrics.mjs`) |
+| Liveness endpoint (named pipe + nonce, no `spawn`) | ✅ done (`proc-liveness.mjs`, 234 ms measured vs 5–24 s for the old probe) |
+| Singleton guard (one daemon per state directory) | ✅ done, refuses with **exit 4** |
 | Background daemon + desktop notifications + autostart (Windows) | ✅ done (`install-watcher.mjs`) |
 | Automatic relay / auto-send into a target session | ❌ platform-blocked, will not be built (see above) |
 | Live state | ❌ post-hoc reconstruction, not faked (see "how it works") |
 | Checklist gate | ⚠️ none, because of coverage (see "known limitations") |
+| A gate that keeps **claimed numbers reproducible** | ❌ **not built.** The same failure shape (a number used as an argument goes stale) has recurred 4 times, each found by hand (ledger DF-109) |
+| GUI / installer / release | ❌ **none of the three.** `oversight-tui.mjs` is a terminal TUI, not a GUI; `scripts/install/` holds a launcher template, not an installer; no tags, no releases |
 
 ## 📦 Building and verifying
 

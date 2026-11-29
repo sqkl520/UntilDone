@@ -149,7 +149,7 @@
 | `claude agents --json` 已经能看会话了，为什么还要用这个？ | 两者回答不同问题：前者答「宿主注册了哪些、此刻 busy/idle/blocked」（没有 `failed`、没有 novelty / idle 时长 / 派生树 / token），后者答「这些会话在干什么、卡在哪儿」。`scan` 判断「该不该管」，`claude agents` 确认「这个会话是否真的注册着、能不能投递」 |
 | `UNCHECKABLE` 占八成的意思是「没问题」吗？ | 不是，是**判不了**。它只在少数有明确工具调用可对的断言上有效（构建成功、测试通过、推送完成、文件数）。把「判不了」说成「没问题」是本项目最不想犯的错 |
 | 能不能让 AI 自动把回复发进目标会话？ | 不能，而且不是没做完 —— 见 [边界一：不能自动接力](#-边界一不能自动接力) |
-| 宿主明明给了 `needs`，为什么我这边大多是空的？ | `needs` / `suggestedReply` 只在**阻塞时**由宿主写入。本机实测 16 个 job 里只有 2 个带 `needs`、1 个带 `suggestedReply` |
+| 宿主明明给了 `needs`，为什么我这边大多是空的？ | `needs` / `suggestedReply` 只在**阻塞时**由宿主写入。2026-11-30 实测 7 个 job 里 3 个带 `needs`、1 个带 `suggestedReply`（这个分母随本机 job 数变，不是产品常量） |
 | 改了 `.claude/agents/` 里的角色，怎么生效？ | 新开的会话自动加载；已打开的不热更新（启动时读入）。改完先跑 `node scripts/check-structure.mjs`，它会查 frontmatter、`description` 长度、只读角色有没有混进 `Edit`/`Bash` |
 | 硬门红了 / 测试红了怎么办？ | 看 [`docs/GUIDE.md`](docs/GUIDE.md) §10「出问题了怎么办」，按报错逐类对照。硬门必须在**仓库根**跑，否则它会把你当前目录当仓库根 |
 
@@ -301,7 +301,7 @@ UNCHECKABLE   155   80.7%   ← 八成判不了
 |---|---|---|
 | 在线停止分类基本失效 | 在线路径 **95.4%** 判 `UNCLASSIFIABLE` | 结构性：要判这次停止是问句还是结束得看下一句，而在线时下一句还没发生 |
 | 通知抑制准确率无法自测 | 无自动测量手段 | 需要人标注「这条该不该发」，没有基准 |
-| `needs` 覆盖稀疏 | 16 个 job 里只有 2 个带 `needs`、1 个带 `suggestedReply` | 宿主只在阻塞时写，取决于用法 |
+| `needs` 覆盖稀疏 | 2026-11-30 实测 7 个 job 里 3 个带 `needs`、1 个带 `suggestedReply` | 宿主只在阻塞时写，取决于用法。**分母随本机 job 数变**，不构成产品指标 |
 | `STALLED` 近乎不可达 | 全语料 0.018% | 见上文「六种状态」 |
 | 清单机制覆盖不到真实使用 | 7 天窗口：不含沙箱 72 份 transcript，派发 54 份（75%），走清单 **1 份（1.4%）** | 加闸只加给已经在守规矩的那一小撮人，而那批人本来不太需要 |
 
@@ -351,49 +351,73 @@ UNCHECKABLE   155   80.7%   ← 八成判不了
 2. **诚实地停下来。** 说「还没做完，等你定方向」的回合没有完成性断言，
    `detectClaims()` 认不出来，走 `no-checkable-claim` 直接放行。**对它零杠杆。**
 
-### 实测数字（2026-11-24 复算，不是估计）
+### 实测数字（2026-11-30 复算，不是估计）
 
-规模：`tasks/runs/stop-hook/` 与 `%LOCALAPPDATA%/Overwatch/stop-hook/` 合计 **412 条**判定记录，
-覆盖 2026-11-11 → 2026-11-23，来自 10 个台账文件。
+规模：`tasks/runs/stop-hook/` 与 `%LOCALAPPDATA%/Overwatch/stop-hook/` 合计 **439 条**判定记录，
+覆盖 2026-11-11 → 2026-11-29，来自 16 个台账文件。
+
+复算命令（任何人都能重跑，分母就是它数出来的）：
+
+```bash
+node -e "
+const fs=require('fs'),p=require('path');
+const dirs=[p.join(process.cwd(),'tasks','runs','stop-hook'),
+            p.join(process.env.USERPROFILE,'AppData','Local','Overwatch','stop-hook')]
+  .filter(fs.existsSync);
+let total=0; const out={}, modes={};
+for(const d of dirs) for(const f of fs.readdirSync(d)){
+  if(!f.endsWith('.jsonl'))continue;
+  for(const line of fs.readFileSync(p.join(d,f),'utf8').split('\n')){
+    if(!line.trim())continue; total++;
+    try{const o=JSON.parse(line);
+      out[o.outcome||'(none)']=(out[o.outcome||'(none)']||0)+1;
+      modes[o.mode||'(none)']=(modes[o.mode||'(none)']||0)+1;
+    }catch{}
+  }
+}
+console.log(total, out, modes);
+"
+```
 
 | 口径 | 数字 |
 |---|---|
-| 总判定记录 | **412** |
-| 其中 `unparsable-input`（输入没解析出来，全是 2026-11-18 之前的老格式） | **214（51.9%）** |
-| 剩下**能解析**的记录 | **198** |
-| ↳ 其中 `no-checkable-claim`（认不出可核对断言 → 放行） | **154 = 77.8%** |
-| ↳ `background-tasks-running`（后台任务在跑 → 放行） | 26 |
-| ↳ `all-claims-supported` | 8 |
-| ↳ `stop-hook-active`（防循环 → 放行） | 2 |
-| ↳ 真拦（`action:"block"`） | 8 |
+| 总判定记录 | **439** |
+| `outcome: allowed`（放行） | **424** |
+| ↳ 其中 `observed-only`（闸没开，只观察） | 6 |
+| ↳ 其中 `allowed-user-intervened`（用户发话后放行） | 6 |
+| `outcome: blocked`（真拦） | **3** |
+| `mode: block`（闸真的开着） | 114 |
+| `mode: off`（闸关着，只记账） | 111 |
+| `mode` 缺失（老格式，2026-11-18 之前） | 214 |
 
-`action:"block"` 那 8 条再拆一层 —— **这里是上一版文档最容易骗人的地方**：
+**`outcome: blocked` 只有 3 条**，比旧版记的 8 条更少 —— 因为旧口径把
+`action:"block"`（请求要拦）和 `outcome:"blocked"`（真的拦住了）混在一起数了。
+现在只数后者。
 
-| 细分 | 条数 | 是不是真拦截 |
-|---|---|---|
-| `mode:"off"` 的观察记录（只记账，宿主根本没收到 block） | **6** | ❌ 不是 |
-| `mode:"block"` + `outcome:"blocked"` + 合成会话 ID（`sim-` / `live-probe-` / `final-c` / `subperf`） | **1** | ❌ 不是 |
-| `mode:"block"` + `outcome:"blocked"` + **真 UUID 会话** | **1** | ⚠️ 但 transcript 落在 e2e 沙箱 |
+这 3 条里，**真实项目、真实会话上的真实拦截 = 0 次**：一条是合成会话 ID，
+一条是 e2e 沙箱（`…/hook-e2e-sandboxes/`），第三条是 `mode:"off"` 下的观察记录
+（宿主根本没收到 block）。逐条可查：
 
-**真实项目、真实会话上的真实拦截 = 0 次。**
-
-最后那条「真 UUID」是 `106aa1ae-4070-4d81-97e0-ff057613dc0a`（2026-11-14，抓的是「三个 bug 都修好了」）。
-它的 transcript 在 `…/hook-e2e-sandboxes/PC3-proj/` 下，是**端到端测试的沙箱**，不是用户项目。
-而且它之后**没有后续记录** —— 没有「拦完之后补了验证再过」的闭环案例。
-
-**唯一一个真实主机会话**（`ea4ef562-…`，D 盘本仓库，87 条判定、跨 2026-11-18 → 11-23）
-全部是 `allow`：`no-checkable-claim` 54 / `background-tasks-running` 26 / `all-claims-supported` 7。
-其中 33 条有可核对断言，**0 条被拦**。
+```bash
+grep -h '"outcome":"blocked"' tasks/runs/stop-hook/*.jsonl \
+  "$USERPROFILE/AppData/Local/Overwatch/stop-hook/"*.jsonl \
+  | node -e "require('readline').createInterface({input:process.stdin})
+      .on('line',l=>{try{const o=JSON.parse(l);
+        console.log(o.at, o.mode, o.sessionId, (o.reason||'').slice(0,40));}catch{}})"
+```
 
 ### 怎么读这些数字
 
-`77.8%` 这个占比**不是**「AI 有 77.8% 的时候在撒谎」。它是「这 198 次收工里，有 154 次
-最后那句话根本没有可核对的完成性断言」。多半是正常收尾（回答问题、汇报进度、
-说「等你定方向」）。它说明的是**这道闸对绝大多数收工回合根本没有触发条件**，
-而不是「它判错了」。
+**`allowed` 占 96.6% 不是「AI 96.6% 的时候在撒谎」**，也不是「这道闸没用」——
+它是「这 439 次收工里，绝大多数最后那句话根本没有可核对的完成性断言」
+（回答问题、汇报进度、说「等你定方向」）。
 
-诚实的那部分反过来说：**它唯一真正抓过的一次真实项目撒谎，是 e2e 沙箱。**
-产品主张「一次做完」在「做没做完」这个维度上，实测拦截次数为 **0**。
+它说明的是**这道闸对绝大多数收工回合根本没有触发条件**。
+
+诚实的那部分反过来说：**在「做没做完」这个维度上，实测真实拦截次数为 0。**
+产品主张「一次做完」靠的不是这道闸 —— 它靠的是 `claim-ledger.mjs` 的四方对账
+和 `delivery-verdict.mjs` 的验收裁决。Stop hook 只是最后一道兜底，而它至今没兜住过任何真事。
+
 
 ### 那它还有什么用
 
@@ -409,8 +433,12 @@ UNCHECKABLE   155   80.7%   ← 八成判不了
 
 ## 📌 当前进度
 
-> 最后更新：2026-11-21。本表只记**实现状态**，不记「计划中的 fixN」——
+> 最后更新：**2026-11-30**。本表只记**实现状态**，不记「计划中的 fixN」——
 > 本仓库没有 tag、没有 Release，版本以 `main` 为准。
+>
+> **规模**（全部本机实测，可复算）：62 个生产脚本 · 57 个测试文件 · **2132 条回归测试** ·
+> 30 条结构硬门 · 13 份角色定义 · 15 份规格 · 5 份 ADR。
+> 台账 `tasks/dev-findings.md` 共 120 条 finding：89 条 `[fixed]`、**17 条 `[open]`**。
 
 **三道闸，逐个说清楚：**
 
@@ -418,7 +446,7 @@ UNCHECKABLE   155   80.7%   ← 八成判不了
 |---|---|---|
 | 开工前问清需求 | `scripts/pre-write-gate.mjs`（`PreToolUse`） | ✅ **已实现，默认关**。`ask.minQuestionsBeforeWrite` 默认 `0` = 判据不存在；开了也只数次数，判不了「问得准不准」 |
 | 过程中自拆清单供确认 | `scripts/claim-ledger.mjs` + `scripts/validate-run.mjs` | ⚠️ **工具在，没有闸**。清单率实测 1.4%（不含沙箱），覆盖不到真实使用，所以没加闸 |
-| 收工前逐项核对落盘 | `scripts/stop-verify-hook.mjs`（`Stop`） | ✅ **已实现，默认 `off`（只记账）**，本机已开 `block`。**验的是「说过的检查做了没有」，不是「活儿做完了没有」**：412 条台账里 `action:"block"` 8 条，真实项目真实会话的真实拦截 **0** 次（拆解见下文「边界二」） |
+| 收工前逐项核对落盘 | `scripts/stop-verify-hook.mjs`（`Stop`） | ✅ **已实现，默认 `off`（只记账）**，本机已开 `block`。**验的是「说过的检查做了没有」，不是「活儿做完了没有」**：439 条台账里 `outcome:"blocked"` 3 条，真实项目真实会话的真实拦截 **0** 次（拆解见下文「边界二」） |
 
 **各模块：**
 
@@ -431,10 +459,17 @@ UNCHECKABLE   155   80.7%   ← 八成判不了
 | 写前闸（读没读过 / 问没问够 / 三档 / 刹车） | ✅ 完成，**默认 observe** |
 | 收工闸（fail-open、只拦证据不足、自设上限） | ✅ 完成，**默认 off** |
 | 产出对账（期望 / 自述 / 磁盘 / transcript 四方） | ✅ 完成 |
+| 交付裁决（验收 × 红队 × 强证据，`0/1/2/3` 四档） | ✅ 完成（`delivery-verdict.mjs`） |
+| 四元组派发检查（产出形态 + 预算） | ✅ 完成（`dispatch-quartet.mjs`） |
+| 五个走量指标（算不出返回 `null`，不返回 0） | ✅ 完成（`compute-metrics.mjs`） |
+| 判活端点（命名管道 + nonce，不 spawn） | ✅ 完成（`proc-liveness.mjs`，实测 234ms vs 旧 5–24s） |
+| 单例守卫（同状态目录只许一个守护进程） | ✅ 完成，被拒时 **exit 4** |
 | 后台守护 + 桌面通知 + 开机自启（Windows） | ✅ 完成（`install-watcher.mjs`） |
 | 自动接力 / 自动把回复发进目标会话 | ❌ 平台封死，不做（见上文） |
 | 实时状态 | ❌ 事后重建，不假装（见「怎么工作」） |
 | 清单闸 | ⚠️ 无闸，原因是覆盖率（见「已知局限」） |
+| 「论据数字可复算」的硬门 | ❌ **未做**。同一形态（论证用数字过期）已重复 4 次，每次都是人工发现（台账 DF-109） |
+| GUI / 安装包 / Release | ❌ **都没有**。`oversight-tui.mjs` 是终端 TUI 不是 GUI；`scripts/install/` 是启动器模板不是安装包；无 tag、无 Release |
 
 ## 📦 构建与验证
 
