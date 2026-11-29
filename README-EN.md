@@ -13,7 +13,7 @@ Cross-session monitoring exists only so you can see how far this pass actually g
 ![CI](https://github.com/sqkl520/UntilDone/actions/workflows/validate.yml/badge.svg)
 ![Node](https://img.shields.io/badge/node-%E2%89%A518.20.4%20%C2%B7%20tests%2020.16%2B-blue?style=flat-square)
 ![Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen?style=flat-square)
-![Tests](https://img.shields.io/badge/regression%20tests-2126-brightgreen?style=flat-square)
+![Tests](https://img.shields.io/badge/regression%20tests-2129-brightgreen?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-green?style=flat-square)
 
 **Zero dependencies** · **Nothing to install** · **Evidence checking works without logging in** —
@@ -183,7 +183,7 @@ ledger**; and **when it can't be judged, say so — never treat missing as evide
 | Layer | What it uses |
 |---|---|
 | Runtime | Node (≥ 18.20.4 for tools, ≥ 20.16.0 for tests), **no `package.json`, no `node_modules`** |
-| Size | 62 production scripts + 57 test files (2126 tests, reconciled by the hard gate against real registration) |
+| Size | 62 production scripts + 57 test files (2129 tests, reconciled by the hard gate against real registration) |
 | Surface | host hooks (`PreToolUse` / `Stop`) + command line + plain text / JSON output |
 | Roles | 13 markdown role definitions under `.claude/agents/` + 1 dispatch skill (loaded by the host directly) |
 | Storage | host transcripts are read-only; own state lives in `tasks/runs/` (gitignored) and a user state directory |
@@ -388,7 +388,7 @@ This boundary is spelled out because it is easily mistaken for "not built yet":
 ```bash
 node scripts/check-structure.mjs     # structural gate: 30 checks, green only at 0 violations
 node scripts/check-links.mjs         # relative doc links resolve (174 .md files, 0 broken)
-node --test scripts/                 # full regression: 57 files, 2126 tests
+node --test scripts/                 # full regression: 57 files, 2129 tests
 ```
 
 `check-structure.mjs` and the full test suite **must both be green before a commit**. Both run in
@@ -414,7 +414,7 @@ test or the gate must go red.
 - **When reporting a bug, include**: the output of `node scripts/overwatch.mjs`, `node --version`, and reproduction steps. It only reports facts, which is exactly what triage needs.
 - **Please open an Issue before writing code**, so the work isn't wasted.
 - **Security reports**: **do not open a public issue** — see [`SECURITY.md`](SECURITY.md).
-- **Running the tests**: `node --test scripts/` (2126 regression tests; **that number is reconciled by the
+- **Running the tests**: `node --test scripts/` (2129 regression tests; **that number is reconciled by the
   hard gate against real registration in source, so a wrong value goes red** — copy it, don't hand-count.
 
 > **No contributor wall and no star chart here, on purpose.** The star count is 0, so a star-history

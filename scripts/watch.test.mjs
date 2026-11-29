@@ -2292,6 +2292,58 @@ test('DF-102：真卡死时仍然要说卡死 —— 标记不能变成免责符
   assert.ok(r.reasons.some((x) => x.includes('jobs')), `理由要指出 jobs，实际 ${JSON.stringify(r.reasons)}`);
 });
 
+// ── DF-106：DF-102 的修法自己造出了一个「永久判绿」 ────────────────────
+//
+// 这是我自己引入的退化，而且**比原缺陷更坏**。
+// `runTick` 在 tick 开头写 `tickStartedAt`，只在 tick 成功跑完后被覆盖 ——
+// 于是「一轮开始 → 写标记 → 崩」留下的现场是「心跳 N 小时前 + 标记刚刚」。
+// 原判据对标记**年龄没有任何上限**，健康检查就永久报「正在跑一轮，什么都别做」。
+//
+// 实测（修前）：心跳 3 小时前 + 标记 1 秒前 → `healthy=true`，
+// 判定「正在跑一轮，已经 1 秒」，处置「什么都别做」。**进程已经死了 3 小时。**
+//
+// 更要命的是它正好短路了 DF-054 的检测手段：DF-054 的死法就是「死在 tick 里」
+// （SIGABRT 在 scanAll 上），而那正是唯一会留下 `tickStartedAt` 的现场。
+
+test('DF-106：标记过期的崩溃现场必须报「没有在工作」，不许永久判绿', async () => {
+  const now = Date.now();
+  // 崩溃现场：心跳 3 小时前，而 tick 标记停在 16 分钟前（> TICK_STALE_MS 的 15 分钟）。
+  // 修前这条 `healthy` 是 true，处置是「什么都别做」。
+  const r = await healthCheck({
+    lastJobsScanAt: new Date(now - 3 * 3600e3).toISOString(),
+    lastProbeAt: new Date(now - 3 * 3600e3).toISOString(),
+    tickStartedAt: new Date(now - 16 * 60e3).toISOString(),
+  }, { nowMs: now });
+  assert.equal(r.healthy, false,
+    '标记超过一轮的合理上限 = 那一轮没跑完就死了，必须报不健康（否则死了三小时还说「什么都别做」）');
+  assert.deepEqual(r.inTick, [], '过期标记不许把任何层标成「进行中」');
+  assert.ok(r.reasons.some((x) => x.includes('没有跑完')),
+    `理由要说清「那一轮没有跑完」，实际 ${JSON.stringify(r.reasons)}`);
+});
+
+test('DF-106 反向：正常的长 tick 与真·刚起步的 tick 仍然要报「正在跑」', async () => {
+  const now = Date.now();
+  for (const [label, agoMs] of [['刚起步', 1000], ['正常长 tick（实测 200 秒）', 200_000]]) {
+    const r = await healthCheck({
+      lastJobsScanAt: new Date(now - 3 * 3600e3).toISOString(),
+      lastProbeAt: new Date(now - 3 * 3600e3).toISOString(),
+      tickStartedAt: new Date(now - agoMs).toISOString(),
+    }, { nowMs: now });
+    assert.equal(r.healthy, true, `${label}：标记在上限内，必须仍报「正在跑」，实际 reasons=${JSON.stringify(r.reasons)}`);
+    assert.ok(r.inTick.length > 0, `${label}：应标成进行中`);
+  }
+});
+
+test('DF-106：tick 跑完之后必须把标记清掉 —— 否则它是一句永久的谎话', () => {
+  // 行为断言要跑一整轮 tick（含扫描），太重；这里钉源码形状：
+  // `runTick` 末尾那次 `saveState(stateDir, state)` 之前必须有 `delete state.tickStartedAt`。
+  // 没有它，成功的 tick 也会把「正在跑」留在盘上 —— 而成功的 tick 本该让它消失。
+  const src = readFileSync(join(import.meta.dirname, 'watch.mjs'), 'utf8');
+  const code = src.split('\n').filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l)).join('\n');
+  assert.match(code, /delete state\.tickStartedAt;/,
+    'runTick 成功后必须 delete state.tickStartedAt —— 不清就等于永久宣称「正在跑」');
+});
+
 test('DF-102：残留标记（tick 开始时刻早于该层上次推进）不许被认成「进行中」', async () => {
   const now = Date.now();
   const r = await healthCheck({

@@ -73,6 +73,16 @@ const JOBS_INTERVAL = 15 * 1000;
 const PROBE_INTERVAL = 5 * MINUTE;
 const FULL_INTERVAL = 30 * MINUTE;
 
+/** 一轮 tick 的**合理耗时上限**（DF-106）。超过它，`tickStartedAt` 就不再证明
+ *  「这一轮正在跑」，而是证明「那一轮死了」。
+ *
+ *  取值依据（本机实测）：首轮扫全量语料 200 秒（20:55:42 → 20:59:02），
+ *  常规 tick 15 秒。15 分钟 = 长 tick 的 4.5 倍、常规 tick 的 60 倍 ——
+ *  既不会把一次正常的长 tick 误判成死掉，也不会让一个崩溃留下的标记永久有效。
+ *  **宁可误报「没有在工作」**（用户去看一眼日志），也不要误报「正在跑」——
+ *  后者的处置是「什么都别做」，而它会让一个死了三小时的守护进程一直没人管。 */
+const TICK_STALE_MS = 15 * MINUTE;
+
 /** 限额（AC6） */
 const PER_SESSION_MAX_24H = 2;
 const GLOBAL_MAX_24H = 8;
@@ -2866,6 +2876,12 @@ export async function runTick({
   // 于是和真身抢同一个 state.json，rename 报 EPERM 把整个 tick 打挂。
   // 2026-10-31 实测：一个 --dry-run 实例跑了 6 小时，真身三次 tick-failed。
   if (!dryRun) {
+    // **清掉 tick 标记**（DF-106）。`state` 是 `loadState` 读出来的对象，
+    // 它带着上一轮 tick 开头写下的 `tickStartedAt`；而这次 saveState 会把
+    // 整个对象写回去。不清的话，这个字段永远停在「最近的某次 tick 开始」，
+    // 而成功的 tick 本该让它消失 —— 一个表达「正在跑」的标记在跑完之后仍然存在，
+    // 那它就是一句永久的谎话。
+    delete state.tickStartedAt;
     saveState(stateDir, state);
     // 见证文件**每次保存后**更新，而不是只在启动时写。
     // 只在启动时写的话，一个跑了一周的进程会把 lastSavedAt 停在一周前，
@@ -3248,7 +3264,27 @@ export async function healthCheck(state, { nowMs = Date.now(), periods = HEALTH_
   // 「正在跑一轮，已经 X」——两件事的处置完全不同（前者要日志，后者只要等）。
   const inTick = [];
   const tickAt = Date.parse((state && state.tickStartedAt) || '');
-  const hasTickMark = Number.isFinite(tickAt);
+  // **标记有年龄上限**（DF-106，2026-11-25 —— 这是我自己 DF-102 修法引入的退化）。
+  //
+  // 现场：`runTick` 在 tick **开头**写 `tickStartedAt`，而它只在 tick 成功跑完时
+  // 被下一次 `saveState(stateDir, state)` 覆盖掉 —— `state` 对象里没有这个字段。
+  // 于是「一轮开始 → 写标记 → 崩」在磁盘上留下的现场是：
+  //   心跳停在 N 小时前 + `tickStartedAt` 是「刚刚」
+  // 而原判据 `running = stale && hasTickMark && tickAt > t` **对标记年龄没有任何上限**，
+  // 于是健康检查会**永久**报「正在跑一轮，什么都别做」。
+  //
+  // 实测（合成现场：心跳 3 小时前 + 标记 1 秒前）：
+  //   `--health` → healthy=true，判定「正在跑一轮，已经 1 秒」，处置「什么都别做」
+  // 而进程已经死了 3 小时。**比原缺陷更坏**：DF-102 之前它至少 exit 1。
+  //
+  // 更糟的是它正好短路了 DF-054 的检测手段 —— DF-054 的死法就是「死在 tick 里」
+  // （SIGABRT 在 scanAll 上），而那正是留下 `tickStartedAt` 的唯一现场。
+  //
+  // 修法：一轮 tick 的**合理耗时上限**。超过它就不是「正在跑」，是「那一轮死了」。
+  // 取 `TICK_STALE_MS`（15 分钟）：本机实测长 tick 200 秒（首轮扫全量语料），
+  // 15 分钟是它的 4.5 倍，既不会误判正常长 tick，也不会让一个死了的标记永远有效。
+  const hasTickMark = Number.isFinite(tickAt) && (nowMs - tickAt) <= TICK_STALE_MS;
+  const tickMarkExpired = Number.isFinite(tickAt) && !hasTickMark;
 
   for (const [name, interval] of Object.entries(periods)) {
     const key = name === 'jobs' ? 'lastJobsScanAt' : 'lastProbeAt';
@@ -3269,7 +3305,7 @@ export async function healthCheck(state, { nowMs = Date.now(), periods = HEALTH_
     const running = stale && hasTickMark && tickAt > t;
     layers.push({ name, interval, lastAt: iso, ageMs, stale, limit, running, tickStartedAt: hasTickMark ? new Date(tickAt).toISOString() : null });
     if (stale && !running) {
-      reasons.push(`${name}：已 ${fmtAge(ageMs)} 未运行（上限 ${fmtAge(limit)}）`);
+      reasons.push(`${name}：已 ${fmtAge(ageMs)} 未运行（上限 ${fmtAge(limit)}）${tickMarkExpired ? '（上一轮 tick 开始于 ' + fmtAge(nowMs - tickAt) + '前，超过一轮的合理上限，那一轮没有跑完）' : ''}`);
     } else if (running) {
       inTick.push(`${name}：这一轮已跑 ${fmtAge(nowMs - tickAt)}（该层上次 ${fmtAge(ageMs)}前，上限 ${fmtAge(limit)}）`);
     }
