@@ -11,7 +11,7 @@
 
 import { readFileSync, readdirSync, existsSync, statSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { join, relative, extname, dirname, resolve } from 'node:path';
+import { join, relative, extname, basename, dirname, resolve } from 'node:path';
 
 import { publishedPathViolations, findKnownIdentifiers } from './published-paths.mjs';
 import { scanLinks, KIND_TEXT } from './link-check.mjs';
@@ -287,9 +287,31 @@ function gitPublishableRootFiles() {
  *  判据搬出去之后，「正则漏了某个形态」会直接红在测试上。
  *  具体漏过的字面量写在 `published-paths.test.mjs`（测试文件被 `PATH_EXEMPT` 豁免）。
  */
+
+/** 会被扫描的**扩展名**。没有扩展名的文件（`.gitattributes` / `.gitignore` /
+ *  `.editorconfig`）单独列在 `SCANNED_BASENAMES` 里。
+ *
+ *  ## 为什么要单独列 `.gitattributes`（DF-113，2026-11-29）
+ *
+ *  原来的判据是 `['.md','.mjs','.js','.json','.yml','.yaml','.txt'].includes(extname(f))`，
+ *  而 `extname('.gitattributes')` 返回**空字符串** —— 于是这个文件**从来没被扫过**。
+ *  实测代价：有人往 `.gitattributes` 的注释里写了一句
+ *  「依据：`<盘符>:\Projects\docs\PROJECT-RULES.md` §3.4.1」，那是**真实的**本机绝对路径，
+ *  而硬门全程绿，直到我手工 `grep` 才发现。
+ *
+ *  这类文件的共同点：**它们都随仓库发出去**（`git ls-files` 里有），
+ *  但都没有扩展名 —— 判据按扩展名筛，它们就整类隐形。
+ *  所以这里不是「补一个文件名」，是**把「有没有扩展名」这个筛选维度补上**。
+ */
+const SCANNED_EXTS = ['.md', '.mjs', '.js', '.json', '.yml', '.yaml', '.txt'];
+/** 无扩展名、但会随仓库发出去的文件。**必须随 `git ls-files` 的根级清单核对**，
+ *  因为「根级文件自动纳入」那条路会被扩展名判据整类挡掉。 */
+const SCANNED_BASENAMES = ['.gitattributes', '.gitignore', '.editorconfig', '.npmignore'];
+const isScannable = (name) => SCANNED_EXTS.includes(extname(name))
+  || SCANNED_BASENAMES.includes(basename(name));
+
 function checkAbsolutePaths() {
   const targets = [];
-
   for (const d of PUBLISHED_DIRS) {
     // 可发布区里的目录**不是每条都必须存在**：`rules/` 与 `spec-adr/` 是
     // 从参考项目继承来的名字，本仓库从来没有过这两个目录（`ls` 实测）。它们是
@@ -316,7 +338,7 @@ function checkAbsolutePaths() {
     // 那种情况由 git 自己报，且它**不是本检查的判据**（本检查判的是泄漏）。
     // `PUBLISHED_FILES_EXTRA`（`LICENSE`）同理：它是「若存在就必须扫」的例外名。
     if (!existsSync(p) || !statSync(p).isFile()) continue;
-    if (!['.md', '.mjs', '.js', '.json', '.yml', '.yaml', '.txt'].includes(extname(f))) continue;
+    if (!isScannable(f)) continue;
     targets.push(p);
   }
   if (existsSync(AGENTS_DIR)) {
@@ -326,7 +348,7 @@ function checkAbsolutePaths() {
   for (const file of targets) {
     const r = rel(file);
     if (PATH_EXEMPT.test(r)) continue;
-    if (!['.md', '.mjs', '.js', '.json', '.yml', '.yaml', '.txt'].includes(extname(file))) continue;
+    if (!isScannable(file)) continue;
     let text;
     try { text = readFileSync(file, 'utf8'); } catch { continue; }
     // 逐个报「行号 + 路径」，不再报「第几次出现」。旧版的 `text.split('\n').find(l => l.includes(h))`

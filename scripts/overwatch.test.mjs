@@ -665,6 +665,18 @@ function mutateEntry(out, replacements) {
 test('DF-076：watcher 健康时，总结行必须是「前提齐了」', () => {
   const now = Date.now();
   const dir = mkdtempSync(join(tmpdir(), 'ow-doc-'));
+  // **必须注入 CLAUDE_PROJECTS_DIR**（DF-111，2026-11-29）。
+  //
+  // 这三条只设 `OVERWATCH_STATE_DIR` 时，`doctor` 的 `transcripts` 那一项仍会去读
+  // **本机真实的** `~/.claude/projects`。CI 的 runner 上没有这个目录，于是那一项判
+  // 「根不存在」，总结行变成「先在这台机器上用一次 Claude Code」——
+  // 而这三条测的是 **watcher 那项**，与机器上有没有会话记录毫无关系。
+  // 结果是同一份代码在开发机全绿、在 CI 四红（实测 run 46246299891）。
+  //
+  // 这不是「CI 环境特殊」，是**测试依赖了本机状态**：
+  // 一台新装的开发机同样会红，而那时候没人会想到是测试夹具的问题。
+  const projects = join(dir, 'projects');
+  mkdirSync(projects, { recursive: true });
   try {
     writeFileSync(join(dir, 'state.json'), JSON.stringify({
       version: 1,
@@ -676,7 +688,9 @@ test('DF-076：watcher 健康时，总结行必须是「前提齐了」', () => 
     }));
     // 同样必须给足预算：`--health` 要约 420ms，默认 1000ms 下会被前面几项挤掉，
     // 那时 watcher 被跳过、总结走「没查」分支，测不到「健康」这个分支。
-    const r = run(['doctor', '--budget', '4000'], { env: { OVERWATCH_STATE_DIR: dir } });
+    const r = run(['doctor', '--budget', '4000'], {
+      env: { OVERWATCH_STATE_DIR: dir, CLAUDE_PROJECTS_DIR: projects },
+    });
     assert.match(r.out, /——\s*前提齐了，可以跑 scan/,
       `watcher 健康时总结必须是「前提齐了」。实测总结行：\n${(r.out.split('\n').find((l) => l.startsWith('合计')) || r.out.slice(-300))}`);
     assert.doesNotMatch(r.out, /没在工作/,
@@ -687,6 +701,9 @@ test('DF-076：watcher 健康时，总结行必须是「前提齐了」', () => 
 test('DF-076：watcher 不健康时，总结行必须是「没在工作」而不是「前提齐了」', () => {
   const now = Date.now();
   const dir = mkdtempSync(join(tmpdir(), 'ow-doc-'));
+  // 同前一条：必须隔离 transcripts 根，否则 CI 上会因「没有 ~/.claude/projects」而红。
+  const projects = join(dir, 'projects');
+  mkdirSync(projects, { recursive: true });
   try {
     writeFileSync(join(dir, 'state.json'), JSON.stringify({
       version: 1,
@@ -699,7 +716,9 @@ test('DF-076：watcher 不健康时，总结行必须是「没在工作」而不
     // **必须给足预算。** `--health` 自己要约 420ms（实测），而默认 1000ms 预算里
     // 前面几项会把它挤掉 —— 那时 watcher 被跳过、总结走「没查」分支，
     // 这条用例就测不到「不健康」这个分支了。实测默认预算下约 1/3 的运行会跳。
-    const r = run(['doctor', '--budget', '4000'], { env: { OVERWATCH_STATE_DIR: dir } });
+    const r = run(['doctor', '--budget', '4000'], {
+      env: { OVERWATCH_STATE_DIR: dir, CLAUDE_PROJECTS_DIR: projects },
+    });
     const sumLine = r.out.split('\n').find((l) => l.startsWith('合计')) || '';
     assert.match(sumLine, /没在工作/,
       `watcher 50 小时没动，总结必须说「没在工作」。实际总结行：\n${sumLine}`);
@@ -709,7 +728,16 @@ test('DF-076：watcher 不健康时，总结行必须是「没在工作」而不
 });
 
 test('DF-076：watcher 那项被预算跳过时，总结行不许说「前提齐了」', () => {
-  const r = run(['doctor', '--budget', '30'], {});
+  // 同样隔离 transcripts 根（DF-111）：预算只有 30ms，transcripts 那项必然被跳过，
+  // 但**不隔离的话它读取本机真实目录**，CI 上「根不存在」与开发机上「根存在」
+  // 会让总结行的前缀不同 —— 而这条测的是「watcher 没查」，不是「有没有会话记录」。
+  const dir = mkdtempSync(join(tmpdir(), 'ow-doc-'));
+  const projects = join(dir, 'projects');
+  mkdirSync(projects, { recursive: true });
+  let r;
+  try {
+    r = run(['doctor', '--budget', '30'], { env: { CLAUDE_PROJECTS_DIR: projects } });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
   // summary 是「合计 …ms … —— <结论>」那一行，**不是输出的最后一行**
   // （后面还有「接着可以跑」的建议，取最后一行会取到建议里的一行命令）。
   const sumLine = r.out.split('\n').find((l) => l.startsWith('合计')) || '';

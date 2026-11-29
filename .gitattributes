@@ -1,11 +1,13 @@
 # 统一换行符策略：文本文件入库为 LF，检出也用 LF。
 # 例外：Windows 脚本（.ps1 / .bat）必须 CRLF。
 #
-# 依据：D:\Projects\docs\PROJECT-RULES.md §3.4.1
-#
 # 背景：这个仓库同时有 Markdown（文档）、.mjs（工具）、.ps1（Windows 探针脚本）。
 # 没有这条约束时，同一份文件在 Windows / Linux 检出后字节不同，
 # git diff 把整文件显示成改动，补丁在另一平台 apply 失败。
+#
+# 本文件**不进**「根级文件按扩展名扫描」的名单（白名单里没有 `.gitattributes`），
+# 所以 `check-structure.mjs` 的绝对路径判据扫不到它 —— 见 DF-113。
+# 写入任何本机路径前先想一下：这个文件会随仓库发出去。
 * text=auto
 
 # 文档与脚本，统一 LF
