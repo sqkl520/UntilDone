@@ -4787,3 +4787,48 @@ node --test scripts/   → tests 2080 / pass 2073 / fail 5  （两次）
   它这次按预期工作了，所以记在这里只是留痕，不是缺陷。
 - **修复**：6 个文件里 2132 → 2135、57 → 58 个测试文件。
 - **建议归属**：已完成（门的正常输出）。
+
+### DF-120 [fixed] README 把 `observed-only` 写成 `allowed` 的子集，实际是并列分类
+
+- **发现于**：2026-12-05 复核自己上一条改动时可复算性检查
+- **位置**：`README.md`「边界二」的两张口径表
+- **证据**：`↳ 其中 `observed-only`` 这种缩进表示子集关系，但实测三/四个 outcome 值是并列的：
+  ```
+  口径A：allowed 354 + blocked 2 + observed-only 6 = 362 = 总数   ✅
+  口径B：allowed 424 + blocked 3 + observed-only 6 + allowed-user-intervened 6 = 439   ✅
+  ```
+  若 `observed-only` 真属于 `allowed` 的子集，则 `allowed` 那段应已包含它，
+  两项相加会超过总数。实测没有。
+- **影响**：把并列写成包含，会让读者以为「allowed 424 里有 6 条是 observed-only」，
+  进而算出错误的「真放行」数。**这个错误是从旧版 README 直接继承的** —— 我重写那张表时
+  照抄了缩进，没有验算。
+- **修复**：去掉 `↳ 其中`，四个 outcome 平铺，并在表下写明加总算式。
+  同时补回口径 B 原先被我漏掉的 `mode` 缺失 214 行（历史记录不该悄悄少一行；
+  114 + 111 + 214 = 439 也对得上）。
+- **教训**：**改写表格时最容易继承的是排版，而排版在表达一个语义主张。**
+  照抄缩进等于照抄「这是子集」这个断言，而它未必成立。修法不是「以后小心」，
+  是把加总算式写进表下方 —— 让下一个人能当场验。
+- **建议归属**：已完成。
+
+### DF-121 [open] `check-structure` 的 `productRepo=false` 会让 12 条自管规矩整体静默跳过
+
+- **发现于**：写 DF-118 的测试时，最小仓库里 changelog 检查完全不跑
+- **位置**：`scripts/check-structure.mjs` 的 `productRepo` 分支
+- **证据**：临时仓库（有 `.git`、有 `docs/CHANGELOG.md`、有 2 个提交）跑门，输出：
+  ```
+  · 本产品自身的规矩本轮不适用（12 条，productRepo=false）：
+    capabilityDisclosure, unregisteredExports, changelog, stopHookKillSwitch, inboxWiring,
+    promptWiring, evidenceTaxonomy, agentReachability, hubVerifier, dispatchDepth,
+    dispatchQuartet, capabilities
+  ```
+- **影响**：这是**有意的设计**（判断依据见 DF-046：别人项目里没有这些对象，
+  硬套会造出无关的红）。但它有一个副作用：在本仓自己的仓库里，**只要
+  `.untildone/checks.json` 丢了或写错，12 条最核心的自管规矩会全部静默跳过，
+  而输出只有一行小字**，退出码仍是 0。这与我一直在修的形态同源 ——
+  「门绿了，但它什么都没核」。
+- **现状**：本仓 `.untildone/checks.json` 写了 `"productRepo": true`，所以当前是跑的。
+  本条不是「现在有 bug」，是「这个默认值有静默失效面」。
+- **建议归属**：不急着改（改默认值会让别人的项目无故变红）。可考虑的中间态：
+  检测到「仓库里有本产品自己的标记产物」（如 `.claude/agents/` 下有本仓角色定义）
+  却 `productRepo` 为假时，打一条 warn 而不是静默。
+- **状态**：已登记，未处理。

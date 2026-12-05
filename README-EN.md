@@ -358,7 +358,7 @@ This boundary is spelled out because it is easily mistaken for "not built yet":
 > **Size** (all measured on the author's machine, reproducible):
 > 62 production scripts · 58 test files · **2135 regression tests** · 30 structural gate checks ·
 > 13 role definitions · 15 spec documents · 5 ADRs.
-> The ledger `tasks/dev-findings.md` holds **119** findings: 91 `[fixed]`, **18 `[open]`**,
+> The ledger `tasks/dev-findings.md` holds **121** findings: 92 `[fixed]`, **19 `[open]`**,
 > 6 `[wontfix]`, 3 `[partially fixed]`, 1 `[triaged]`.
 > The older figure of 120 was wrong on two counts: it did not match the "89 + 17" given on
 > the same line, and no gate checks this number (see DF-117).

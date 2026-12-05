@@ -389,11 +389,13 @@ console.log(total, out, modes);
 |---|---|
 | 总判定记录 | **362** |
 | `outcome: allowed`（放行） | **354** |
-| ↳ 其中 `observed-only`（闸没开，只观察） | 6 |
 | `outcome: blocked`（真拦） | **2** |
+| `outcome: observed-only`（闸没开，只观察） | 6 |
 | `mode: block`（闸真的开着） | 37 |
 | `mode: off`（闸关着，只记账） | 111 |
 | `mode` 缺失（老格式，2026-11-18 之前） | 214 |
+
+> 前四行是**并列**分类，加起来等于总数：354 + 2 + 6 = 362。它们不是子集关系。
 
 **口径 B：2026-11-30 的历史值（439 条，含已丢失的本机台账，不可复算）**
 
@@ -401,11 +403,14 @@ console.log(total, out, modes);
 |---|---|
 | 总判定记录 | **439** |
 | `outcome: allowed`（放行） | **424** |
-| ↳ 其中 `observed-only`（闸没开，只观察） | 6 |
-| ↳ 其中 `allowed-user-intervened`（用户发话后放行） | 6 |
 | `outcome: blocked`（真拦） | **3** |
+| `outcome: observed-only`（闸没开，只观察） | 6 |
+| `outcome: allowed-user-intervened`（用户发话后放行） | 6 |
 | `mode: block`（闸真的开着） | 114 |
 | `mode: off`（闸关着，只记账） | 111 |
+| `mode` 缺失（老格式，2026-11-18 之前） | 214 |
+
+> 同样是并列：424 + 3 + 6 + 6 = 439；`mode` 侧 114 + 111 + 214 = 439 也对得上。
 
 **`outcome: blocked` 只有个位数**，比旧版记的 8 条更少 —— 因为旧口径把
 `action:"block"`（请求要拦）和 `outcome:"blocked"`（真的拦住了）混在一起数了。
@@ -472,7 +477,7 @@ grep -h '"outcome":"blocked"' tasks/runs/stop-hook/*.jsonl \
 >
 > **规模**（全部本机实测，可复算）：62 个生产脚本 · 58 个测试文件 · **2135 条回归测试** ·
 > 30 条结构硬门 · 13 份角色定义 · 15 份规格 · 5 份 ADR。
-> 台账 `tasks/dev-findings.md` 共 **119** 条 finding：91 条 `[fixed]`、**18 条 `[open]`**、
+> 台账 `tasks/dev-findings.md` 共 **121** 条 finding：92 条 `[fixed]`、**19 条 `[open]`**、
 > 6 条 `[wontfix]`、3 条 `[partially fixed]`、1 条 `[triaged]`。
 > 旧版写「120 条」是错的——它既数多了，又与同一行给出的「89 + 17」对不上（见 DF-117）。
 > 复算：`grep -cE '^### DF-[0-9]{3} \[' tasks/dev-findings.md`。
