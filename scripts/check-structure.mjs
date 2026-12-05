@@ -2541,6 +2541,14 @@ function checkChangelog() {
   const missing = [];
   for (let i = 0; i < boundary; i++) {
     const { h, subject } = commits[i];
+    // 已经写进 CHANGELOG 的提交不欠账。这一行长期缺失：`isRecorded` / `recorded`
+    // 定义在 2508 行却从没被调用，于是「在 CHANGELOG 里补上 hash」这条唯一的
+    // 合法补记路径**根本不生效** —— 补了也红，只能靠新开一个改 CHANGELOG 的提交
+    // 来挪边界。函数注释第 2530 行写的三个条件是「没动 CHANGELOG + 改了源码/规格
+    // + 没被任何 hash 引用」，代码只实现了前两个。
+    // 用 map 查而不是 `git show --format=%H` 逐个问：commits 里的 %h 是短 hash，
+    // 两侧都按前缀比，与 isRecorded 的判据一致。
+    if (isRecorded(h)) continue;
     const files = git(['show', '--name-only', '--format=', h]);
     if (files === null) continue;
     const touched = files.trim().split('\n').filter(Boolean)

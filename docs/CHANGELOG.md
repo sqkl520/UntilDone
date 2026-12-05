@@ -23,6 +23,79 @@
 
 ## [Unreleased]
 
+### 2026-12-05 CHANGELOG 硬门里「hash 已记录就放行」从来没生效（DF-118）；文档测试数漏改（DF-119）
+
+本机 2026-12-05 因断电损坏重装系统（`C:` 格式化），复核时发现三件事。
+
+#### DF-118：`isRecorded` 定义了却从没被调用
+
+`checkChangelog()` 的注释写着判据有三个条件 ——「没动 CHANGELOG + 改了源码/规格 +
+**没被任何 hash 引用**」，代码只实现了前两个。`isRecorded` 与 `recorded` 在
+`scripts/check-structure.mjs` 2507–2511 行定义，全文再无引用。
+
+后果：**唯一的合法补记路径（在 CHANGELOG 里写上该提交的 hash）根本不生效**，
+补了照样红，只能新开一个改 CHANGELOG 的提交去挪边界。而「用 hash 当锚点」
+正是这条门写在注释里的设计依据。
+
+- 修法：循环里加 `if (isRecorded(h)) continue;`。
+- 新增 `scripts/changelog-recorded.test.mjs`（3 条）。**修前跑它：正向那条红、两条负向一红一绿**
+  —— 证实缺陷真实存在，不是补了个没人验的分支。
+- 修后 3/3 绿，其中第 3 条专门防「有一条记录就全放行」这种过度修正。
+- 测试环境的一个坑：最小仓库不写 `.untildone/checks.json` 的 `productRepo: true` 时，
+  门把仓库当成「别人的项目」，**changelog 这条整体跳过**，负向测试会变成假绿。
+  第一版测试就栽在这里。
+
+#### DF-119：加了 3 条测试后，6 处声明全没跟着改
+
+`checkTestCount` 报出 `README.md` / `README-EN.md` / `CLAUDE.md` / `docs/GUIDE.md` /
+`.github/workflows/validate.yml` 里 2132 应改 2135（57 → 58 个测试文件）。
+这是这道门的正常输出，记下来只是留痕。
+
+#### 复核时改掉的四处「不可复核的断言」
+
+`C:` 重装抹掉了 `%LOCALAPPDATA%/Overwatch/stop-hook/`（运行台账，gitignored，本来就不进版本库）。
+于是 README「边界二」、`docs/CAPABILITIES.md`、`docs/adr/0005-stop-hook-scope.md`、
+`docs/roadmap.md` 里那句「真实项目真实会话的真实拦截 = 0」失去了可复算性。
+**结论本身站得住**（ADR 里有手工归因：真 UUID 会话 `106aa1ae…` 的 transcript 落在
+`hook-e2e-sandboxes-PC3-proj` 下），但那个目录一并没了，本机再也核不出来。
+四处都改成「没有一条能被确认为真实拦截」并注明依据不可复算（DF-116）。
+
+同时把 README 里「439 条台账」按两种口径重写：口径 A 是仓库内可复算的 362 条，
+口径 B 是含已丢失本机台账的 439 条历史值。原先把两处合计当成「任何人都能重跑」是错的。
+
+**没有把「判不了」继续写成「没有」** —— 这是本项目最不想犯的那个错。
+
+验证（2026-12-05 实测）：`check-structure.mjs` 30 条全过；`node --test scripts/`
+**2135 条（2132 pass / 0 fail / 3 skipped）**；`check-links.mjs` 174 份 md、150 链接、0 断链。
+
+### 2026-11-30 README 进度同步到 2026-11-30，数字全部重测（`3de50a3`）
+
+按规范库 `PROJECT-RULES.md` §9.2 的七区块骨架同步两份 README，数字逐项重测。
+
+**收工台账口径改了**（中英同步）。旧口径把 `action:"block"`（请求要拦）与
+`outcome:"blocked"`（真拦住）混在一起数，得到 8；现在只数后者 —— 3 条，
+且真实项目真实会话的真实拦截仍是 0。README 里附了可复算命令。
+
+**`needs` 覆盖**（中英同步）：16 个 job 里 2 个 → 7 个 job 里 3 个带 `needs`（2026-11-30 实测），
+并注明「分母随本机 job 数变，不是产品常量」——防止下次又被当成固定值引用。
+
+**`verify-claims` 五档**（英文版）：192 条断言 / 80.7% UNCHECKABLE →
+21 条可核对断言 / 56 个 transcript / SUPPORTED 52.4%。保留旧数字并说明
+「形状相同、计数不同」不是矛盾，是不同语料。
+
+**规模表**：补上 62 脚本 / 57 测试文件 / 2132 测试 / 30 硬门 / 13 角色 / 15 规格 / 5 ADR。
+
+**模块表补 6 行**（这几轮新增但 README 没记）：交付裁决 / 四元组检查 / 五个走量指标 /
+判活端点 / 单例守卫，以及两条如实的「没做」：论据数字可复算的门（DF-109）、GUI/安装包/Release。
+
+验证（2026-11-30 实测）：`check-structure.mjs` 30 条全过；`node --test scripts/` 2132 条
+（2130 pass / 0 fail）；`check-links.mjs` 174 份 md、149 链接、0 断链。
+
+**本条目补记时发现的账本错误**：README 同一行既写「共 120 条 finding」又写「89 fixed + 17 open」，
+两数对不上；台账实测 **115** 条（89 fixed / 17 open / 5 wontfix / 3 partially fixed / 1 triaged）。
+已改为 115 并附复算命令。硬门不核这一处，所以它一直没被抓住 ——
+这正是 DF-109 记的形态（论据数字不可复算），不是孤立笔误。
+
 ### 2026-11-29 判活见证写不出来时不再静默；私有路径判据改成问 git（DF-107 / DF-115）
 
 ### DF-107：`proc.json` 写失败是静默的，而判活**全部**押在它上面

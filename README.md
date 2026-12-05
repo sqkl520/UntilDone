@@ -12,7 +12,7 @@
 ![CI](https://github.com/sqkl520/UntilDone/actions/workflows/validate.yml/badge.svg)
 ![Node](https://img.shields.io/badge/node-%E2%89%A518.20.4%20%C2%B7%20tests%2020.16%2B-blue?style=flat-square)
 ![Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen?style=flat-square)
-![Tests](https://img.shields.io/badge/regression%20tests-2132-brightgreen?style=flat-square)
+![Tests](https://img.shields.io/badge/regression%20tests-2135-brightgreen?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-green?style=flat-square)
 
 **零依赖** · **不用安装** · **不登录也能核对证据** —— `git clone` 之后 `node scripts/overwatch.mjs` 就行
@@ -177,7 +177,7 @@
 | 层 | 用了什么 |
 |---|---|
 | 运行时 | Node（工具 ≥ 18.20.4，测试 ≥ 20.16.0），**无 `package.json`、无 `node_modules`** |
-| 代码量 | 62 个生产脚本 + 57 个测试文件（2132 条回归测试，硬门数**真实注册**对账） |
+| 代码量 | 62 个生产脚本 + 58 个测试文件（2135 条回归测试，硬门数**真实注册**对账） |
 | 接口面 | 宿主 hooks（`PreToolUse` / `Stop`）+ 命令行 + 纯文本 / JSON 输出 |
 | 角色 | `.claude/agents/` 13 份 markdown 定义 + 1 个调度 skill（宿主直接加载） |
 | 存储 | 宿主 transcript 只读；自己的状态落在 `tasks/runs/`（gitignored）与用户状态目录 |
@@ -351,21 +351,27 @@ UNCHECKABLE   155   80.7%   ← 八成判不了
 2. **诚实地停下来。** 说「还没做完，等你定方向」的回合没有完成性断言，
    `detectClaims()` 认不出来，走 `no-checkable-claim` 直接放行。**对它零杠杆。**
 
-### 实测数字（2026-11-30 复算，不是估计）
+### 实测数字（2026-11-30 复算；2026-12-05 因本机重装改口径）
 
-规模：`tasks/runs/stop-hook/` 与 `%LOCALAPPDATA%/Overwatch/stop-hook/` 合计 **439 条**判定记录，
-覆盖 2026-11-11 → 2026-11-29，来自 16 个台账文件。
+规模：`tasks/runs/stop-hook/` 与 `%LOCALAPPDATA%/Overwatch/stop-hook/` **两处合计** 439 条判定记录，
+覆盖 2026-11-11 → 2026-11-29，来自 16 个台账文件。这是 2026-11-30 的实测值。
 
-复算命令（任何人都能重跑，分母就是它数出来的）：
+**2026-12-05 这半份分母没了。** 本机因断电损坏重装系统（`C:` 被格式化），
+`%LOCALAPPDATA%/Overwatch/stop-hook/` 随 `C:` 一起消失，**不在任何备份里**
+（它是运行台账，`.gitignore` 排除了，本来就不进版本库）。
+
+所以现在**只有仓库内那 8 个 jsonl 还能复算**：362 条，覆盖 2026-11-11 → 2026-11-21。
+`439` 这个数保留在这里当历史记录，但它**已经不是任何人都能重跑出来的数**了 ——
+写在这里是为了不让读者以为下面那张表能原样复现。下面两张表分别标了口径。
+
+**口径 A：仓库内可复算（362 条，2026-11-11 → 2026-11-21）**
 
 ```bash
 node -e "
 const fs=require('fs'),p=require('path');
-const dirs=[p.join(process.cwd(),'tasks','runs','stop-hook'),
-            p.join(process.env.USERPROFILE,'AppData','Local','Overwatch','stop-hook')]
-  .filter(fs.existsSync);
+const d=p.join(process.cwd(),'tasks','runs','stop-hook');
 let total=0; const out={}, modes={};
-for(const d of dirs) for(const f of fs.readdirSync(d)){
+for(const f of fs.readdirSync(d)){
   if(!f.endsWith('.jsonl'))continue;
   for(const line of fs.readFileSync(p.join(d,f),'utf8').split('\n')){
     if(!line.trim())continue; total++;
@@ -381,6 +387,18 @@ console.log(total, out, modes);
 
 | 口径 | 数字 |
 |---|---|
+| 总判定记录 | **362** |
+| `outcome: allowed`（放行） | **354** |
+| ↳ 其中 `observed-only`（闸没开，只观察） | 6 |
+| `outcome: blocked`（真拦） | **2** |
+| `mode: block`（闸真的开着） | 37 |
+| `mode: off`（闸关着，只记账） | 111 |
+| `mode` 缺失（老格式，2026-11-18 之前） | 214 |
+
+**口径 B：2026-11-30 的历史值（439 条，含已丢失的本机台账，不可复算）**
+
+| 口径 | 数字 |
+|---|---|
 | 总判定记录 | **439** |
 | `outcome: allowed`（放行） | **424** |
 | ↳ 其中 `observed-only`（闸没开，只观察） | 6 |
@@ -388,19 +406,19 @@ console.log(total, out, modes);
 | `outcome: blocked`（真拦） | **3** |
 | `mode: block`（闸真的开着） | 114 |
 | `mode: off`（闸关着，只记账） | 111 |
-| `mode` 缺失（老格式，2026-11-18 之前） | 214 |
 
-**`outcome: blocked` 只有 3 条**，比旧版记的 8 条更少 —— 因为旧口径把
+**`outcome: blocked` 只有个位数**，比旧版记的 8 条更少 —— 因为旧口径把
 `action:"block"`（请求要拦）和 `outcome:"blocked"`（真的拦住了）混在一起数了。
 现在只数后者。
 
-这 3 条里，**真实项目、真实会话上的真实拦截 = 0 次**：一条是合成会话 ID，
-一条是 e2e 沙箱（`…/hook-e2e-sandboxes/`），第三条是 `mode:"off"` 下的观察记录
-（宿主根本没收到 block）。逐条可查：
+**没有一条能被确认为「真实项目真实会话的真实拦截」。** 口径 B 的 3 条拆开是：
+一条合成会话 ID（`live-probe-2`）、一条 `mode:"off"` 下的观察记录（宿主根本没收到 block）、
+一条真 UUID 会话（`106aa1ae…`）—— 后者在 ADR 里被归为 e2e 沙箱，但**那个沙箱目录已随
+2026-12-05 的 `C:` 重装消失，无法再复核**（详见「边界二」）。口径 A 的 2 条是前两类。
+逐条可查：
 
 ```bash
 grep -h '"outcome":"blocked"' tasks/runs/stop-hook/*.jsonl \
-  "$USERPROFILE/AppData/Local/Overwatch/stop-hook/"*.jsonl \
   | node -e "require('readline').createInterface({input:process.stdin})
       .on('line',l=>{try{const o=JSON.parse(l);
         console.log(o.at, o.mode, o.sessionId, (o.reason||'').slice(0,40));}catch{}})"
@@ -408,15 +426,31 @@ grep -h '"outcome":"blocked"' tasks/runs/stop-hook/*.jsonl \
 
 ### 怎么读这些数字
 
-**`allowed` 占 96.6% 不是「AI 96.6% 的时候在撒谎」**，也不是「这道闸没用」——
-它是「这 439 次收工里，绝大多数最后那句话根本没有可核对的完成性断言」
-（回答问题、汇报进度、说「等你定方向」）。
+**`allowed` 占 97% 不是「AI 97% 的时候在撒谎」**，也不是「这道闸没用」——
+它是「这些收工回合里，绝大多数最后那句话根本没有可核对的完成性断言」
+（回答问题、汇报进度、说「等你定方向」）。口径 A 是 354/362 = 97.8%，
+口径 B 是 424/439 = 96.6%，两者结论同向：分母怎么取都不改变这个判断。
 
 它说明的是**这道闸对绝大多数收工回合根本没有触发条件**。
 
-诚实的那部分反过来说：**在「做没做完」这个维度上，实测真实拦截次数为 0。**
+诚实的那部分反过来说：**在「做没做完」这个维度上，没有被证实过的真实拦截。**
+
+**但这个结论的证据现在是不可复核的**（2026-12-05 复核发现）：
+
+- 它原本的依据在 [`docs/adr/0005-stop-hook-scope.md`](docs/adr/0005-stop-hook-scope.md)：
+  那条真 UUID 会话（`106aa1ae…`）的 transcript 落在
+  `.claude/projects/C--Users-Administrator-AppData-Local-Temp-hook-e2e-sandboxes-PC3-proj/` 下，
+  是端到端测试沙箱，不是用户项目。**那个目录随 2026-12-05 的 `C:` 重装一起没了。**
+  结论当时成立，现在无法在这台机器上重跑出来。
+- 台账里的 `project.kind` 字段**从来没产出过有效判定**：362 条里 148 条是 `unknown`、
+  214 条缺失，只有 55 条带 `cwd`。想用这个字段复核「是不是真实项目」的人会一无所获 ——
+  这是分类器本身的缺口，不是数据碰巧缺失。
+
+所以现在的准确说法是：**有依据，但依据不能复算**。把它写成「实测 0 次」会让读者
+以为自己能重跑出同一个数 —— 这正是本项目最不想犯的那类错误。
+
 产品主张「一次做完」靠的不是这道闸 —— 它靠的是 `claim-ledger.mjs` 的四方对账
-和 `delivery-verdict.mjs` 的验收裁决。Stop hook 只是最后一道兜底，而它至今没兜住过任何真事。
+和 `delivery-verdict.mjs` 的验收裁决。Stop hook 只是最后一道兜底。
 
 
 ### 那它还有什么用
@@ -436,9 +470,12 @@ grep -h '"outcome":"blocked"' tasks/runs/stop-hook/*.jsonl \
 > 最后更新：**2026-11-30**。本表只记**实现状态**，不记「计划中的 fixN」——
 > 本仓库没有 tag、没有 Release，版本以 `main` 为准。
 >
-> **规模**（全部本机实测，可复算）：62 个生产脚本 · 57 个测试文件 · **2132 条回归测试** ·
+> **规模**（全部本机实测，可复算）：62 个生产脚本 · 58 个测试文件 · **2135 条回归测试** ·
 > 30 条结构硬门 · 13 份角色定义 · 15 份规格 · 5 份 ADR。
-> 台账 `tasks/dev-findings.md` 共 120 条 finding：89 条 `[fixed]`、**17 条 `[open]`**。
+> 台账 `tasks/dev-findings.md` 共 **119** 条 finding：91 条 `[fixed]`、**18 条 `[open]`**、
+> 6 条 `[wontfix]`、3 条 `[partially fixed]`、1 条 `[triaged]`。
+> 旧版写「120 条」是错的——它既数多了，又与同一行给出的「89 + 17」对不上（见 DF-117）。
+> 复算：`grep -cE '^### DF-[0-9]{3} \[' tasks/dev-findings.md`。
 
 **三道闸，逐个说清楚：**
 
@@ -446,7 +483,7 @@ grep -h '"outcome":"blocked"' tasks/runs/stop-hook/*.jsonl \
 |---|---|---|
 | 开工前问清需求 | `scripts/pre-write-gate.mjs`（`PreToolUse`） | ✅ **已实现，默认关**。`ask.minQuestionsBeforeWrite` 默认 `0` = 判据不存在；开了也只数次数，判不了「问得准不准」 |
 | 过程中自拆清单供确认 | `scripts/claim-ledger.mjs` + `scripts/validate-run.mjs` | ⚠️ **工具在，没有闸**。清单率实测 1.4%（不含沙箱），覆盖不到真实使用，所以没加闸 |
-| 收工前逐项核对落盘 | `scripts/stop-verify-hook.mjs`（`Stop`） | ✅ **已实现，默认 `off`（只记账）**，本机已开 `block`。**验的是「说过的检查做了没有」，不是「活儿做完了没有」**：439 条台账里 `outcome:"blocked"` 3 条，真实项目真实会话的真实拦截 **0** 次（拆解见下文「边界二」） |
+| 收工前逐项核对落盘 | `scripts/stop-verify-hook.mjs`（`Stop`） | ✅ **已实现，默认 `off`（只记账）**，本机已开 `block`。**验的是「说过的检查做了没有」，不是「活儿做完了没有」**：可复算的 362 条台账里 `outcome:"blocked"` 2 条（含已丢失本机台账的旧口径是 3/439），**其中没有一条能被确认为真实项目真实会话的真实拦截，也没有一条能被排除**（拆解见下文「边界二」） |
 
 **各模块：**
 
@@ -481,7 +518,7 @@ grep -h '"outcome":"blocked"' tasks/runs/stop-hook/*.jsonl \
 ```bash
 node scripts/check-structure.mjs     # 结构硬门：30 项检查，0 违规才绿
 node scripts/check-links.mjs         # 文档相对链接不悬空（170 份 .md，0 断链）
-node --test scripts/                 # 全量回归：57 个文件、2132 条（注册数；pass/fail 以当场输出为准）
+node --test scripts/                 # 全量回归：57 个文件、2135 条（注册数；pass/fail 以当场输出为准）
 ```
 
 `check-structure.mjs` 与全量测试**都必须绿才能提交**。两条命令都在一秒到半分钟量级，
@@ -506,7 +543,7 @@ CI 上跑的是同一套（[`validate.yml`](.github/workflows/validate.yml)）�
   它只说事实，正好是排查需要的那一份。
 - **想改代码请先开个 Issue 说一声**，避免白写。
 - **安全报告**：**不要开公开 issue**，见 [`SECURITY.md`](SECURITY.md)。
-- **跑测试**：`node --test scripts/`（2132 条回归测试；**这个数字由硬门对账**：它 import 每个测试文件
+- **跑测试**：`node --test scripts/`（2135 条回归测试；**这个数字由硬门对账**：它 import 每个测试文件
   数**真实注册**了几条，与 `ℹ tests` 逐条相等，写错即红。所以照抄即可、不必手工数）。
 
 > **贡献者名单和 Star 曲线这里目前都没有。** star 数是 0，star-history 会画出一张空图；
