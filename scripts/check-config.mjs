@@ -191,6 +191,13 @@ export const CHECK_DOMAINS = Object.freeze({
   docConstants: 'universal',
   researchIndex: 'universal',
   capabilities: 'product',
+  // `claimedNumbers` 核的是「本仓库 README / 台账里的论据数字」（DF-109）：
+  // `CLAIMS` 声明的是**本仓的**文档句子（「共 N 条 finding」「8 个 jsonl」），
+  // 取数口径绑着本仓的 `tasks/runs/stop-hook/` 与 `tasks/dev-findings.md`。
+  // 别人的项目里这些声明与数据源都不存在 —— 放 universal 会让它在那边
+  // 每次都把「README 里没有这句声明」当红报出来，正是 DF-051 的教训
+  // （「那不是检查，那是要求对方复制我们整套文档」）。
+  claimedNumbers: 'product',
   livingDocsCoverage: 'universal',
 });
 

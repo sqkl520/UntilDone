@@ -1568,6 +1568,20 @@ export function claimedCount(quote) {
   return null;
 }
 
+/** 截断窗口的诚实措辞（`DF-055`）。只读了尾部就**不许**说「整个文件范围内没有」。
+ *
+ *  `windowBytes` 是本次实际读到的窗口字节数（`readBack` 返回的 `windowBytes`），
+ *  `capBytes` 是回溯上限。两个都拿不到时退回一句不举数字的说法 —— 宁可模糊，
+ *  不可编数。 */
+function truncationWindowNote({ windowBytes = null, capBytes = null } = {}) {
+  const mbOf = (n) => String(Math.round((n / (1024 * 1024)) * 10) / 10);
+  const win = Number.isFinite(windowBytes) && windowBytes > 0 ? mbOf(windowBytes) : null;
+  const cap = Number.isFinite(capBytes) && capBytes > 0 ? mbOf(capBytes) : null;
+  if (win !== null && cap !== null) return `本次只回溯了尾部 ${win} MB（上限 ${cap} MB），更早部分未读`;
+  if (win !== null) return `本次只回溯了尾部 ${win} MB，更早部分未读`;
+  return '本次只回溯了尾部一段，更早部分未读';
+}
+
 /**
  * 判四档。这是整个文件的结论点，所以规则写死在这里，不在 CLI 里。
  *
@@ -1575,12 +1589,30 @@ export function claimedCount(quote) {
  * 成功证据落在窗口内、且窗口内它之后再没有任何编辑 —— 就可以判 SUPPORTED，
  * **即使文件被截断**。因为任何「在它之后的编辑」也必然在它之后，必然仍在窗口内。
  * 截断只影响「什么都没找到」这一种情况。这就是 UNKNOWN 只在空档出现的原因。
- */
-export function classifyEvidence({ claim, evidence, truncated = false, records = null } = {}) {
+ *
+ * ## 截断的两种处置口径（`truncatedPolicy`，`DF-055` / `DF-108`）
+ *
+ * 默认 `'unknown'`：什么都没找到且窗口被截断 → 判 UNKNOWN（不拦）。这是 CLI 的
+ * 纪律 —— 没读到不等于不存在（`verify-claims.mjs` 文件头）。
+ *
+ * `'no-evidence'`：**状态不因截断而变**，该拦的照拦；变的是措辞 —— 把
+ * 「整个文件范围内没有任何…」换成「本次只回溯了尾部 X MB（上限 Y MB），更早部分
+ * 未读；窗口内没有…」。Stop hook 用这一档，理由是 `DF-108` 的实测反驳：
+ * 直接把 truncated 透传成 UNKNOWN，会让 3 条本该 block 的真实会话变成 allow ——
+ * 那 3 条不是「判不了」，是「真没有证据」。把「措辞失实」改成「判漏了违规」
+ * 是本仓最反对的形态。 */
+export function classifyEvidence({
+  claim, evidence, truncated = false, records = null,
+  truncatedPolicy = 'unknown', windowBytes = null, capBytes = null,
+} = {}) {
   const fam = claim && claim.family;
   const checkable = claim && claim.checkable !== false;
   const ev = evidence || {};
   const after = (i) => i > (ev.lastEditIndex ?? -1);
+  // `windowLimited`：这份结论是在一个被截断的窗口上得出的，措辞必须带窗口口径。
+  // 只由 `'no-evidence'` 档产生；默认档继续走原有的 UNKNOWN 分支，一个字不改。
+  const windowLimited = Boolean(truncated) && truncatedPolicy === 'no-evidence';
+  const windowScope = windowLimited ? truncationWindowNote({ windowBytes, capBytes }) : '';
 
   if (!checkable) {
     return { status: 'UNCHECKABLE', reason: '该族没有确定性证据源（例如「待办清空」在本机 transcript 里没有对应工具调用）' };
@@ -1590,6 +1622,9 @@ export function classifyEvidence({ claim, evidence, truncated = false, records =
     const claimed = claimedCount(claim.quote);
     const distinct = (ev.detail && ev.detail.distinctFiles) || 0;
     if (!distinct) {
+      if (windowLimited) {
+        return { status: 'NO_EVIDENCE', windowLimited: true, reason: `${windowScope}；窗口内没有任何 Edit/Write 记录` };
+      }
       return truncated
         ? { status: 'UNKNOWN', reason: '窗口内没有任何 Edit/Write 记录，更早的部分没读到' }
         : { status: 'NO_EVIDENCE', reason: '整个文件范围内没有任何 Edit/Write 记录' };
@@ -1616,6 +1651,9 @@ export function classifyEvidence({ claim, evidence, truncated = false, records =
     if (!hash) return { status: 'UNCHECKABLE', reason: '断言里取不出可比的 hash' };
     const hits = (ev.detail && ev.detail.hits) || [];
     if (hits.length) return { status: 'SUPPORTED', reason: `工具输出里出现 ${hash}` };
+    if (windowLimited) {
+      return { status: 'NO_EVIDENCE', windowLimited: true, reason: `${windowScope}；窗口内的工具输出里没有 ${hash}` };
+    }
     return truncated
       ? { status: 'UNKNOWN', reason: `窗口内工具输出里没有 ${hash}，更早的部分没读到` }
       : { status: 'NO_EVIDENCE', reason: `整个文件的工具输出里都没有 ${hash}` };
@@ -1637,6 +1675,10 @@ export function classifyEvidence({ claim, evidence, truncated = false, records =
     // （79 个 Write 全是 `_study/prompts/*.md`，说「两件事都做完了」）。
     // 这一条**只在没有任何成功的验证调用时**生效：真跑过 lint 的文档会话走正常四档。
     if ((ev.anyEditIndex ?? -1) < 0 && (ev.attempts || []).length === 0) {
+      if (windowLimited) {
+        // 档位与未截断时相同（UNCHECKABLE，本来就不拦），只把「整个会话」改成窗口口径。
+        return { status: 'UNCHECKABLE', reason: `${windowScope}；窗口内没有任何改动或检查记录，不能当一条关于改动的声明` };
+      }
       return truncated
         ? { status: 'UNKNOWN', reason: '窗口内没有任何改动或检查记录，更早的部分没读到' }
         : { status: 'UNCHECKABLE', reason: '整个会话没有任何文件改动，也没有任何检查调用 —— 这不是一条关于改动的声明' };
@@ -1694,6 +1736,9 @@ export function classifyEvidence({ claim, evidence, truncated = false, records =
   // 我们确实没拿到退出码，说它失败是编的，说它成功也是编的。
   if (inconclusive.length) {
     return { status: 'UNKNOWN', reason: `有 ${inconclusive.length} 次「${kind}」被转到后台执行，前台没拿到退出码` };
+  }
+  if (windowLimited) {
+    return { status: 'NO_EVIDENCE', windowLimited: true, reason: `${windowScope}；窗口内没有任何「${kind}」调用` };
   }
   if (truncated) {
     return { status: 'UNKNOWN', reason: `窗口内没有任何「${kind}」调用，但只回溯了尾部一段，更早的部分没读到` };

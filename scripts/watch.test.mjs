@@ -2816,6 +2816,213 @@ test('DF-107：--health 读到「见证读不出」时，不许说成「没有�
       '处置要说清「先查占用，不要直接重启」——重启会掩盖它是怎么写坏的');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+// ── DF-107 读侧：写失败必须落盘，健康判据才看得见 ─────────────────────
+//
+// 写侧（87d3b89）只解决了「这一轮不静默」：ERROR 进日志、进 summary.errors。
+// 但 `--health` 是**另一个进程**，它两个都看不到 —— 它能看到的只有磁盘。
+// 于是「判活见证写不出来」在健康检查里仍然表现为「一切正常」，或拿旧见证
+// 给出一个听起来很确定的结论。三条一起钉：写盘、读盘、不误伤。
+
+/** 把一份 state 写进新临时目录，返回目录。 */
+function writeBadState(dir, state) {
+  writeFileSync(join(dir, 'state.json'), JSON.stringify(state));
+  return dir;
+}
+
+test('DF-107 读侧：runTick 把见证写失败落进 state.json（--health 必须看得见）', async () => {
+  const dir = tmp();
+  const claude = tmp();
+  try {
+    // 现场与写侧那条同构：proc.json 建成目录 → writeFileSync EISDIR。
+    mkdirSync(join(dir, 'proc.json'), { recursive: true });
+    mkdirSync(join(claude, 'jobs'), { recursive: true });
+    mkdirSync(join(claude, 'projects'), { recursive: true });
+    writeFileSync(join(dir, 'state.json'), JSON.stringify({ version: 1 }));
+    await runTick({
+      dir, claudeDir: claude, dryRun: false, nowMs: Date.now(),
+      notifier: async () => {}, classify: () => null, observations: null,
+      logger: { info: () => {}, warn: () => {}, error: () => {} },
+      scan: async () => ({ sessions: [], elapsedMs: 1, exitCode: 0 }),
+    });
+    const saved = JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8'));
+    assert.ok(Array.isArray(saved.lastTickErrors),
+      `state.json 必须有 lastTickErrors 数组，实际：${JSON.stringify(saved.lastTickErrors)}`);
+    assert.ok(saved.lastTickErrors.length >= 1,
+      '见证写失败必须落盘 —— 只进日志与 summary.errors 的话，--health 看不见它');
+    assert.match(saved.lastTickErrors[0].kind, /proc-witness-write-failed/);
+    assert.ok(typeof saved.lastTickErrors[0].msg === 'string' && saved.lastTickErrors[0].msg.length > 0);
+    // 而 healthCheck 读到它必须降级为不健康、且点名叫证写失败。
+    const h = await healthCheck(saved, { nowMs: Date.now() });
+    assert.equal(h.healthy, false, '见证写不进 → 健康判据必须说不出「健康」');
+    assert.ok(h.reasons.some((x) => /witness/.test(x) && /没写进去/.test(x)),
+      `理由要点名叫证写失败，实际：${JSON.stringify(h.reasons)}`);
+    const out = formatHealth(h);
+    assert.match(out, /在工作，但判活见证写不出来/,
+      `心跳正常、只有见证坏了 —— 不许说成「没有在工作」：\n${out}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(claude, { recursive: true, force: true });
+    rmSync(`${dir}.witness.json`, { force: true });
+  }
+});
+
+test('DF-107 读侧：下一轮成功时清掉留痕 —— 留痕描述现状，不是历史', async () => {
+  const dir = tmp();
+  const claude = tmp();
+  try {
+    mkdirSync(join(claude, 'jobs'), { recursive: true });
+    mkdirSync(join(claude, 'projects'), { recursive: true });
+    writeFileSync(join(dir, 'state.json'), JSON.stringify({
+      version: 1,
+      lastTickErrors: [{ kind: 'proc-witness-write-failed', at: new Date().toISOString(), msg: '旧的失败' }],
+    }));
+    await runTick({
+      dir, claudeDir: claude, dryRun: false, nowMs: Date.now(),
+      notifier: async () => {}, classify: () => null, observations: null,
+      logger: { info: () => {}, warn: () => {}, error: () => {} },
+      scan: async () => ({ sessions: [], elapsedMs: 1, exitCode: 0 }),
+    });
+    const saved = JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8'));
+    assert.deepEqual(saved.lastTickErrors, [],
+      '这一轮见证写成功了，上一轮的留痕必须清掉 —— 不清的话一次失败会永远判不健康');
+    const h = await healthCheck(saved, { nowMs: Date.now() });
+    assert.equal(h.healthy, true, '见证写成功、心跳也在跑 → 必须判健康');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(claude, { recursive: true, force: true });
+    rmSync(`${dir}.witness.json`, { force: true });
+  }
+});
+
+test('DF-107 读侧：坏 state.json 里的 lastTickErrors 不许把 --health 炸掉', async () => {
+  // `loadState` 用 `{...base, ...parsed}` 合并，外来非数组值会原样进来；
+  // `doctor` 更是直接 JSON.parse 后调 healthCheck，**不经过 loadState**。
+  // 两处都必须校验形状 —— 否则「看不见」被换成「--health 抛 TypeError」，更坏。
+  const now = Date.now();
+  const fresh = {
+    lastJobsScanAt: new Date(now - 30_000).toISOString(),
+    lastProbeAt: new Date(now - 60_000).toISOString(),
+  };
+  for (const bad of ['not-an-array', 42, { msg: 'x' }, null]) {
+    const dir = tmp();
+    try {
+      const { state } = loadState(writeBadState(dir, { ...fresh, lastTickErrors: bad }), { nowMs: now });
+      assert.deepEqual(state.lastTickErrors, [],
+        `loadState 必须把 ${JSON.stringify(bad)} 归成空数组，实际：${JSON.stringify(state.lastTickErrors)}`);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+    // 绕过 loadState 直接喂 —— doctor 走的就是这条路。
+    await assert.doesNotReject(
+      healthCheck({ ...fresh, lastTickErrors: bad }, { nowMs: now }),
+      `healthCheck 拿到 ${JSON.stringify(bad)} 不许抛 —— doctor 直接 JSON.parse 后就会这么调`);
+  }
+  // 数组里混进坏条目：只保留形状对的，且不抛。
+  const r = await healthCheck({ ...fresh, lastTickErrors: [null, 'x', { kind: 'k' }, { msg: 'ok', at: new Date(now).toISOString() }] }, { nowMs: now });
+  assert.equal(r.healthy, false, '形状对的条目仍在，必须判不健康');
+  assert.equal(r.reasons.filter((x) => /witness/.test(x)).length, 1, '只有一条形状对的条目该产生理由');
+});
+
+test('DF-107 读侧：proc.json 正常时 --health 仍判健康（不许误伤）', async () => {
+  const dir = tmp();
+  try {
+    const now = Date.now();
+    const w = writeProcWitness(dir, { nowMs: now }); // 真写一次，不是构造
+    assert.equal(w.ok, true);
+    const ws = readProcWitnessDetailed(dir);
+    const h = await healthCheck({
+      lastJobsScanAt: new Date(now - 30_000).toISOString(),
+      lastProbeAt: new Date(now - 60_000).toISOString(),
+      lastTickErrors: [],
+    }, {
+      nowMs: now,
+      procWitness: ws.witness,
+      procWitnessState: ws,
+      logHealth: { healthy: true, at: new Date(now).toISOString() },
+    });
+    assert.equal(h.healthy, true, `健康现场不许被判坏：${JSON.stringify(h.reasons)}`);
+    assert.equal(h.witnessOnly, false);
+    assert.ok(!h.layers.some((l) => l.name === 'witness'), '没有留痕时不许出现 witness 层');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ── DF-107 读侧 · doctor 内联路径 ─────────────────────────────────────
+//
+// `overwatch.mjs` 的 doctor 在进程内调 `healthCheck`，但原来只传
+// `readProcWitness`（把所有失败折成 null）—— 「见证文件在、但读不出」在 doctor
+// 里仍被说成「没有见证」，同一个缺陷换了个入口。这里不复制判据：跑真 doctor 真身。
+
+const OVERWATCH = join(HERE, 'overwatch.mjs');
+
+test('DF-107 读侧：doctor 内联路径把「见证读不出」说成读不出，不许说成「没有见证」', () => {
+  const dir = tmp();
+  const projects = tmp();
+  try {
+    mkdirSync(join(dir, 'proc.json'), { recursive: true }); // EISDIR
+    const stale = new Date(Date.now() - 50 * 3600e3).toISOString();
+    writeFileSync(join(dir, 'state.json'), JSON.stringify({
+      version: 1, lastJobsScanAt: stale, lastProbeAt: stale, notified: {},
+    }));
+    // doctor 的 watcher 项可能被预算跳过 —— 给足预算；transcripts 根必须隔离（DF-111）。
+    const r = spawnSync(process.execPath, [OVERWATCH, 'doctor', '--json', '--budget', '20000'], {
+      encoding: 'utf8',
+      env: { ...process.env, OVERWATCH_STATE_DIR: dir, CLAUDE_PROJECTS_DIR: projects },
+      timeout: 30_000,
+      windowsHide: true,
+    });
+    assert.doesNotThrow(() => JSON.parse(r.stdout), `doctor --json 必须输出合法 JSON：\n${r.stdout}\n${r.stderr}`);
+    const data = JSON.parse(r.stdout);
+    const step = data.steps.find((s) => s && s.id === 'watcher');
+    assert.ok(step, 'doctor 必须有 watcher 那一项');
+    assert.ok(step.facts.skipped == null, `watcher 项被预算跳过了，这条测不到判据：${step.facts.skipped}`);
+    const raw = JSON.parse(step.facts.raw);
+    assert.equal(raw.process && raw.process.verdict, 'unverified',
+      `见证读不出 = 判不了，不许给别的结论：${JSON.stringify(raw.process)}`);
+    assert.match(raw.process.reason, /读不出/,
+      `doctor 必须说「读不出来」——原来这里说的是「没有进程见证（proc.json 缺失）」：\n${raw.process.reason}`);
+    assert.equal(raw.process.witnessState, 'unreadable');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(projects, { recursive: true, force: true });
+  }
+});
+
+test('DF-107 读侧：doctor 的 verdict 与总结行把「见证写不出来」与「没在工作」分开', () => {
+  const dir = tmp();
+  const projects = tmp();
+  const claudeHome = tmp();
+  try {
+    mkdirSync(join(dir, 'proc.json'), { recursive: true });
+    const now = Date.now();
+    writeFileSync(join(dir, 'state.json'), JSON.stringify({
+      version: 1,
+      lastJobsScanAt: new Date(now - 30_000).toISOString(),
+      lastProbeAt: new Date(now - 60_000).toISOString(),
+      notified: {},
+      lastTickErrors: [{ kind: 'proc-witness-write-failed', at: new Date(now - 15_000).toISOString(), msg: '判活见证写不进 X（EISDIR）' }],
+    }));
+    const r = spawnSync(process.execPath, [OVERWATCH, 'doctor', '--json', '--budget', '20000'], {
+      encoding: 'utf8',
+      env: {
+        ...process.env, OVERWATCH_STATE_DIR: dir, CLAUDE_PROJECTS_DIR: projects,
+        // 隔离宿主来源，免得这台机器的 jobs/sessions 影响别的项（本用例只断言 watcher 项）。
+        CLAUDE_CONFIG_DIR: claudeHome,
+      },
+      timeout: 30_000,
+      windowsHide: true,
+    });
+    assert.doesNotThrow(() => JSON.parse(r.stdout), `doctor --json 必须输出合法 JSON：\n${r.stdout}\n${r.stderr}`);
+    const data = JSON.parse(r.stdout);
+    const step = data.steps.find((s) => s && s.id === 'watcher');
+    assert.ok(step && step.facts.skipped == null, `watcher 项没跑：${JSON.stringify(step && step.facts)}`);
+    assert.equal(step.facts.healthy, false, '见证写不出来必须判不健康');
+    assert.equal(step.facts.witnessOnly, true, 'witnessOnly 必须透传（判据不许挂在中文串上）');
+    assert.match(step.facts.verdict, /判活见证写不出来/, `verdict 不许说成「没有在工作」：${step.facts.verdict}`);
+    assert.match(step.text, /witness 上一轮写失败/, `人类输出要点名 witness 层：${step.text}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(projects, { recursive: true, force: true });
+    rmSync(claudeHome, { recursive: true, force: true });
+  }
+});
 
 test('DF-101：端点应答了但 nonce 不符（PID 被复用）→ 放行', async () => {
   const dir = tmp();

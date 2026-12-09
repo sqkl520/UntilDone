@@ -23,6 +23,335 @@
 
 ## [Unreleased]
 
+### 2026-12-10 六路证据门修复集成：探针 arity、台账判据、论据数字对账、判活读侧、截断措辞；测试数同步 2153 → 2175
+
+本条集成收口三条工作路的产出（gate / docsnum / ledger），并修复对抗票点名的 blocker
+（集成时文档数字与实测脱节）。六条 finding 的修法与负向证据分述如下。
+
+#### DF-122：探针的 arity 假象与异常吞没（`checkImportable` 机制重写）
+
+旧机制两个洞，都是「覆盖了但结论被扔掉」：
+
+- `eval("[" + src + "]")` 给每个实参列表**多包一层数组**：`'[a, b]'`（两个实参）变成
+  `[[a, b]]`（一个实参）。JS 不查 arity，函数「没炸」就成了通过的假象——618 条探针里
+  442 条的 arity 全是假的。
+- `catch` 只认 `ReferenceError`，其余异常静默放过；异步 rejection 走
+  `await r.catch(() => {})`，**连 catch 块都进不去**。「函数在任何输入下都炸」与
+  「函数工作正常」在屏幕上同形。
+
+修法（`scripts/check-structure.mjs`）：
+
+- 探针值改为**实参列表本身**（`v(...a)`），求值后不再包层；
+- 同步抛与异步 rejection 一律记 failures，错误类型与消息进汇总（截 140 字）；
+- 同名但签名不同的导出改走新表 `PROBE_ARGS_BY_MODULE`（键 `模块:导出`，命中优先于
+  两张扁平表）——`formatReport` 有 10 个模块各自实现、签名完全不同，扁平表只可能
+  命中其中一个的形状；
+- 唯一豁免 = `PROBE_THROW_ALLOW` 逐条登记（键必须模块限定），且豁免条目必须打印
+  成提示——**不可见的豁免是另一种静默**。该表当前为空：618 条探针在新语义下全部
+  不抛（2026-12-09 实测）。
+
+负向证据（`scripts/gate-probe.test.mjs`，4 条用例，全部真跑硬门子进程）：
+(a) 把求值改回旧双层包裹 → 门红且输出具体 `TypeError`（`formatReport` /
+`makeNonce` 等的 arity 假象以可见形态回归）；(b) 夹具导出同步 `throw TypeError` →
+门红并点名模块与导出；(c) 夹具返回 rejected Promise → 门红；(d) 登记
+`PROBE_THROW_ALLOW` 后同一条炸法不进违规但**必须打印豁免提示**，撤销登记后
+同一炸法必须红。
+
+#### DF-122 第二半：台账判据补洞（`checkLedger` 两条硬判据）
+
+旧判据 `^(DF-\d{3}) \[` 让两类标题**从解析里静默消失**：编号后带字
+（`### DF-021 的残留风险 [open] …`）与完全没有 `[状态]` 段（`### DF-069 修了：…`）。
+实测 HEAD 上台账 126 个 `^### DF-` 标题里 5 个是这种形状，而状态枚举、open 计数、
+README 对账全部看不见它们。修法（「新债严、旧债宽」分界）：
+
+- **判据一（标题格式）**：每个 `^### DF-` 标题必须形如 `DF-三位数字 [枚举状态]`，
+  否则红。格式不合的标题会被所有统计静默跳过——改标题，不加宽容解析。
+- **判据二（开放条目的状态行）**：状态属于开放类（open / triaged / scheduled /
+  partially fixed）的条目，正文必须有 `**状态**：` 行；已收口条目（fixed /
+  wontfix）豁免——实测 122 条严格条目里 95 条没有状态行且全部已收口，
+  给它们补零信息状态行是用格式噪声换绿灯。
+
+台账本体已按新判据整理（`tasks/dev-findings.md`）：122 个标题全部合规
+（fixed 92 / open 13 / partially fixed 7 / wontfix 10，triaged 0），开放类 20 条
+全部有 `**状态**：` 行。另按台账自己的证据纪律给五条 fixed 条目（DF-006 / DF-010 /
+DF-056 / DF-087 / DF-069）补「证据已不可复核（2026-12-10 补注）」——数据源随
+2026-12-05 重装消失，**「不可复核」不等于「没有」**，原始数字保留。
+
+负向证据（`scripts/gate-ledger.test.mjs`，8 条用例，最小台账夹具 + 真跑硬门）：
+编号后带字 / 缺 `[状态]` 段 / `[bogus-state]`（带连字符，旧窄正则的洞）/
+`[partially fixed]` 计入开放类 / 开放条目缺状态行 / 标题正文矛盾——六条全部
+门红且点名；合规台账对照组零 dev-findings 违规；fixed 条目缺状态行不红。
+
+#### DF-109 最小版：论据数字与产生它的计算绑定（`checkClaimedNumbers` 新检查）
+
+README / 台账里当**论据**用的数字（「共 N 条 finding」「+ N 个测试文件」）从来没有
+机制核过——DF-109 记了同一形态重复四次，每一次都是事后人工发现，没有一次被门抓住。
+新检查（`scripts/check-claimed-numbers.mjs` + `check-structure.mjs` 的
+`checkClaimedNumbers` + `check-config.mjs` 的 `CHECK_DOMAINS` 登记
+`claimedNumbers: 'product'`）：声明（`CLAIMS` 22 条，本仓的句子）→ 取数
+（`stopHookStats` / `findingsStats` / `countFiles`，口径与 README 的复算命令逐字一致）
+→ 比对（`scanClaimedNumbers`）。三种结果三种处置：
+
+- 数字对不上 → failures → 门**红**；
+- 数据源不在盘上（干净 clone 没有 gitignore 掉的运行台账）→ unavailable →
+  打「本轮判不了」，**不计入通过**——「判不了」不等于「没有」；
+- 声明匹配不到（措辞改了）→ misses → 提示，判据不许静默失去输入。
+
+`CHECK_NAMES` 由 30 变 31；五个导出已登记进 `checkImportable` 的参数表与注册表
+（2026-12-10 集成时补——四个纯读盘函数进 `PROBE_ARGS` 实际调用，`CLAIMS` 是
+冻结数据登记在 `REGISTERED`）。本检查上线当天就抓到了真红：集成时 README 六处
+`testFiles = 58` 对不上实测 61（见下方「集成同步」）。
+
+负向证据（`scripts/gate-claimed.test.mjs`，10 条用例）：取数口径三条
+（「判不了=null、0 是合法值」、严格标题计数、后缀过滤）+ CLAIMS 五量形状 +
+数字不符 → failures（带 claimed / actual / line）+ 数字一致 → 不进 failures +
+数据源缺失 → unavailable 且与 failures 互斥 + 措辞漂移 → misses；端到端在整仓
+副本里把 README 的「共 N 条 finding」改错一位 → 硬门红并点名声明 id。
+
+#### DF-055：截断后「整个文件范围内没有」的陈述失实（措辞修法，拦截力不变）
+
+`stop-verify-hook.mjs` 的 `verdictFor()` 硬编码 `truncated: false`：transcript 的
+8 MB 有界回溯明明只读了尾部，判定照样写「整个文件范围内没有任何 X 调用」。
+修法受 DF-108 的实测反驳约束——直接把 `truncated` 透传成 `UNKNOWN` 会让 3 条本该
+block 的真实会话变 allow（那 3 条按整文件全读核对**真的没有证据**）。把「措辞错」
+修成「漏判」是本仓最反对的形态，所以走新参数 `truncatedPolicy: 'no-evidence'`：
+档位与拦截力**完全不变**，只有「整个文件范围内」换成「本次只回溯了尾部 X MB
+（上限 Y MB），更早部分未读」（`verify-claims.mjs` 的 `truncationWindowNote`，
+窗口字节数拿不到时退回不举数字的说法，不编 MB 数）。`classifyEvidence` 默认口径
+（`truncatedPolicy: 'unknown'`）一个字不改，CLI 判据不受影响。
+
+负向证据（`stop-verify-hook.test.mjs` 5 条 + `verify-claims.test.mjs` 7 条）：
+`no-evidence` 口径下档位仍是 `NO_EVIDENCE`（不退回 UNKNOWN）；reason 带窗口
+大小与上限且不再声称「整个文件范围」；未截断时与默认口径逐字相同；窗口字节数
+未知时不编 MB 数；负向用例证明「若退回默认分支档位会变 UNKNOWN——本仓拒绝那种修法」。
+
+#### DF-107 读侧收尾：doctor 内联路径不再把「见证写不出来」说成「没在工作」
+
+写侧静默已在 `87d3b89` 修掉（`87d3b89`：判活见证写失败不再静默）。本轮收尾读侧
+最后一条路：`overwatch.mjs` doctor 的内联 `healthCheck` 调用原来只传
+`readProcWitness()`（把所有读失败折成 null），「见证文件在、但读不出」被说成
+「没有见证」。现在传 `readProcWitnessDetailed()` + `procWitnessState`，并把
+`healthCheck` 给出的 `witnessOnly`（心跳正常、只有见证层坏）渲染成
+「在工作，但判活见证写不出来（判活依据不可信）」，与「没有在工作」**分开说**；
+witness 层的显示值（「上一轮写失败 / 正常」）不再套「上次 X 前」的年龄措辞。
+配套：`watch.mjs` 的 `runTick` 把写侧事故覆盖写进 `state.lastTickErrors`
+（成功一轮清空——描述现状，不是历史），`healthCheck` 读到非空即判不健康；
+`loadState` 与 `healthCheck` 对该字段各做一次形状校验（坏文件把「看不见」换成
+「`--health` 抛错」比原缺陷更坏）。
+
+负向证据（`watch.test.mjs` 6 条 + `overwatch.test.mjs` 1 条）：写失败落进
+state.json 且 `--health` 能看见；下一轮成功清掉留痕；坏 state.json 不许把
+`--health` 炸掉；proc.json 正常时不误伤；doctor 内联路径把「见证读不出」说成
+读不出；doctor 的 verdict 与总结行把「见证写不出来」与「没在工作」分开。
+
+#### 文档假话订正（DF-038 的第四次变体）
+
+`docs/CAPABILITIES.md` §3.5、`templates/pre-write-gate.settings.json`、
+本文件 2026-11-19 条目三处仍写「`question-audit.mjs` 主分支硬编码只认
+`AskUserQuestion`，只有 `ExitPlanMode` 的会话闸门数 1、审计数 0」——而
+`53d007f` 已让主分支走 `isAskToolName()` 并加了 `ExitPlanMode` 分支。实测
+（`node -e` 直接调 `scanSession()`，transcript 只含一条 `ExitPlanMode`）：
+
+```
+{ "askCalls": 1, "distinctQuestions": 1, "firstAsk": 1, "questionsKnown": 1 }
+```
+
+三处改为「三处实现不同、行为一致」，历史条目不改写正文，加【2026-12-08 更正】
+指向本条。同批：`docs/CAPABILITIES.md` 的 `install-watcher.mjs status` 补三档
+退出码语义（`0` / `1` 安装坏 / `2` 存活坏，处置不同）；`check-links` 实测
+174 份 .md / 150 链接 / 0 断链，两处「170 份」订正。
+
+#### 集成同步（本条提交当场修的 blocker）
+
+三条工作路并发收尾后，测试注册数从 2153 漂到 2175（`gate-probe` / `gate-ledger` /
+`gate-claimed` 三个新测试文件 + 四份既有测试文件新增 22 条用例，共 61 个文件），
+而文档停在 2153 / 58——对抗票点名的 13 条违规，全部是这一处脱节，集成时一次改齐：
+
+| 文档 | 写点 | 原文 | 实测 |
+|---|---|---|---|
+| `README.md` | 徽章 / 规模行 / 运行段 / 贡献段 / 代码量表 | 2153 条 ×4、58 个测试文件 ×3 | **2175 条 / 61 个测试文件** |
+| `README-EN.md` | 徽章 / 规模行 / 运行段 / 贡献段 / 代码量表 | 同上五处 | 同上 |
+| `CLAUDE.md` | 常用命令注释 | 2153 | 2175 |
+| `docs/GUIDE.md` | 测试数声明 | 58 个文件 / 2153 条 | 61 个 / 2175 条 |
+| `.github/workflows/validate.yml` | 硬门注释 | 2153 | 2175 |
+
+取数命令：`node -e "import('./scripts/regression-count.mjs').then(m => m.countRegisteredTests('scripts').then(console.log))"`
+→ `count: 2175, files: 61, errors: 0`（win32 与 linux 平台同数，门在报红时已复数）。
+testFiles 六处由 `checkClaimedNumbers` 的六条声明对账（61）。
+
+另两处集成修复：
+
+- `check-structure.mjs` 的 `checkLedger` 注释里两处快照数已过期
+  （「开放类 19 条」「98 条没有状态行」），按 2026-12-10 复算改为 20 / 95
+  （122 条严格条目：closed 102 条里 7 条有正文状态行）。
+- `check-config.test.mjs` 两处夹具（`makeProject` / `makeAlienProject`）的
+  import 闭包清单补 `check-claimed-numbers.mjs`——`check-structure.mjs` 新
+  import 它之后，旧夹具在临时项目里 `ERR_MODULE_NOT_FOUND` 崩，与 2026-11-22
+  的坑同型第二次，注释已记。
+
+#### 验证（全部真实跑，本机 2026-12-10）
+
+- `node scripts/check-structure.mjs` → **exit 0**，「✓ 已执行的 31 条检查全部通过」
+  （4 处未跑为既有目录缺失：`rules/` / `spec-adr/` 不存在、两个本机私有路径跳过）。
+- `node --test scripts/` → **exit 0**：`ℹ tests 2175 / pass 2172 / fail 0 /
+  skipped 3`（3 条 skip 全在 `entry-symlink` / `pre-write-gate` /
+  `probe-parser-divergence.test.mjs` 的环境门，与本轮改动无关，49.2s）。
+- `node scripts/check-links.mjs` → exit 0，「扫描 174 份 .md，检查 150 个相对链接，
+  0 个断链」。
+- 负向证据四组（临时副本 `git archive HEAD` + 工作树改动覆盖，真实输出）：
+  (a) README 的 `+ 61 个测试文件` 改成 59 → 门 exit 1，点名
+  「第 180 行声称 testFiles = 59，实际 61（声明 test-files-readme-size）」；
+  (b) 从 `REGISTERED` 删掉五个导出的登记行 → 五条「未登记」提示原样回归；
+  (c) 删掉 DF-019（open）的 `**状态**：` 行 → 门 exit 1，点名
+  「DF-019 标题是 [open]（开放类），正文没有 `**状态**：` 行」；
+  (d) CLAUDE.md 的 2175 改回 2153 → 门 exit 1，报「回归测试数写的是 2153，
+  实跑注册 2175 条（61 个文件）；换成 linux 平台也是 2175 条」。四组恢复后均回到 exit 0。
+
+**没做 / 没验证的（如实记）**：
+
+- README 里未绑定机制的数字（15 份规格、5 份 ADR 等）未逐条实测——本轮任务范围
+  是门点名的写点；机制覆盖面见 `check-claimed-numbers.mjs` 文件头的「没覆盖什么」。
+- `INTENTIONALLY_PROBED_FREE` 与 `PROBE_THROW_ALLOW` 两张表相对 HEAD 零新增条目
+  （逐字节 diff 复核；后者在本轮是**新出现的空表**，0 条豁免）。
+- 非 git 副本（`git archive` 解包形态）跑硬门会在 `tasks/runs` 私有路径判定上报
+  一条既有红（问 git 拿到 128 → 字面回落 → 判据看不见 `.gitignore` 的目录规则，
+  DF-115 记过的形态）；负向验证副本以移除 `tasks/runs` 空目录对齐
+  `dispatch-coverage.test.mjs` 夹具形态绕开，门本体未改。
+- 三个 gate 测试文件每条用例跑一次真实门子进程，全量套件时长从 ~46.6s 涨到
+  ~49.2s（实测 2175 条 49.2s）。共享基准副本的优化未做（保持每用例独立）。
+
+
+**背景**：DF-038 的假话在 `53d007f` 之后换了三次形状，每次都被验收或人工抓住。
+这次核对发现仍有三处（`docs/CAPABILITIES.md`、`templates/pre-write-gate.settings.json`、
+本文件 2026-11-19 条目）在写「`question-audit.mjs` 主分支硬编码只认 `AskUserQuestion`，
+只有 `ExitPlanMode` 的会话闸门数 1、审计数 0」——而 `ExitPlanMode` 分支正是同一提交
+`53d007f` 加的。也就是说，**这句纠正假话的话本身，在写下的同一提交里就成了假话**。
+
+实测（本机 2026-12-08，`node` 直接调 `scanSession()`，构建一条只含
+`tool_use: ExitPlanMode` 的记录）：
+
+```
+{ "askCalls": 1, "distinctQuestions": 1, "firstAsk": 1, "questionsKnown": 1,
+  "forms": ["exit-plan-mode"] }
+```
+
+`53d007f^` 的 `question-audit.mjs` 里 `ExitPlanMode` 出现 0 次，`53d007f` 的 diff 同时
+加入了 `import { ... isAskToolName } from './pre-write-gate.mjs'` 与该分支 —— 三处文档
+与代码在同一提交里互相矛盾。
+
+#### 修法
+
+- `docs/CAPABILITIES.md` §3.5 判据表：`question-audit.mjs` 一行改为「同两个名字，走
+  `isAskToolName()`」+ 实测数字；保留「三处实现不同、行为一致」这半边真话
+  （`measure-ask-vs-tell.mjs` 确实没 import 它，验收 2026-11-20 指出的是这一点）。
+- `templates/pre-write-gate.settings.json` 的 `_how_to_enable`：同样改为行为一致 + 实现
+  不同的准确描述，并注明旧句在 `53d007f` 之后不成立。
+- 本文件 2026-11-19 条目**不改历史正文**，在表行末尾加「2026-12-08 更正」指向上面这段。
+  CHANGELOG 是历史记录，改写旧条目等于篡改「当时我们相信什么」——那本身就是一种假话。
+
+#### README 数字订正（全部当场复算）
+
+| 位置 | 原文 | 实测 | 复算命令 |
+|---|---|---|---|
+| `README.md:526` / `README-EN.md:408` | 57 个测试文件 | **58** | `git ls-files 'scripts/*.test.mjs' \| wc -l` → 58 |
+| `README.md:525` | 170 份 `.md` | **174** | `node scripts/check-links.mjs` → 「扫描 174 份 .md」 |
+| `docs/CAPABILITIES.md:54` | 170 份 | **174** | 同上 |
+
+`README-EN.md:407` 早已写 174 —— 同一事实中文 README 与英文 README 各写一个数，漂了两轮。
+这正是 DF-109 记的形态（论据数字不可复算），不是孤立笔误。
+
+#### `install-watcher.mjs status` 退出码三档补进能力清单
+
+`scripts/install-watcher.mjs:180-197` 自 DF-070 起就是三档（`1` = 安装坏 / `2` = 存活坏 /
+`0` = 正常），而 `docs/CAPABILITIES.md:43` 仍写「已安装 / 未安装」。已补齐三档与处置差别。
+
+#### `checkClaimedNumbers`：CHECK_NAMES 30 → 31（由 gate 工作路实现，本条只同步文档侧）
+
+新的 `checkClaimedNumbers` 检查进入 `scripts/check-config.mjs` 的 `CHECK_DOMAINS` 后，
+`CHECK_NAMES` 由 30 变 31。硬门的「N 项检查」对账只认中文「N 项检查 / N 条检查」，
+**英文与「N 条结构硬门」不在它的正则里**。这不是推测，是 A/B 实测：在临时副本里把
+`CHECK_NAMES` 留在 30、只改文档，门只报两行——
+
+```
+[README.md] 第 68 行写「31 项检查」，实际 30 条（CHECK_NAMES）
+[README.md] 第 524 行写「31 项检查」，实际 30 条（CHECK_NAMES）
+```
+
+`README.md:479`、`README-EN.md:71/:359/:406` 全部**没有被抓**。所以本轮把
+
+| 文件 | 行（改前） | 原文 |
+|---|---|---|
+| `README.md` | 68 | 「30 项检查」 |
+| `README.md` | 479 | 「30 条结构硬门」 |
+| `README.md` | 524 | 「结构硬门：30 项检查」 |
+| `README-EN.md` | 71 | 「30 checks」 |
+| `README-EN.md` | 359 | 「30 structural gate checks」 |
+| `README-EN.md` | 406 | 「structural gate: 30 checks」 |
+
+六处一起改成 31，不依赖门去抓。（改后这六处与 `CHECK_NAMES` 的重合面只剩能被门抓的
+`:68` / `:524`；另外四处只能靠人记得改——这是硬门现有覆盖面的事实，不是新发现。）
+
+**注意**：本条目写时 `checkClaimedNumbers` 尚未合入（并行工作路）。31 这个数在集成后
+以 `node -e "import('./scripts/check-config.mjs').then(m=>console.log(m.CHECK_NAMES.length))"`
+的实测为准。**在那之前，这两处会红**——这是预期中的红，不是回归。
+
+**测试条数联动**：如果集成阶段落地本报告里那条 `question-audit.test.mjs` 用例，
+注册数 2135 → 2136，门会点名 7 处（`README.md` ×2、`README-EN.md` ×2、`CLAUDE.md`、
+`docs/GUIDE.md`、`.github/workflows/validate.yml`）要求同步。实测输出：
+```
+[README.md] 回归测试数写的是 2135，实跑注册 2136 条（58 个文件）；换成 linux 平台也是 2136 条 → 与平台无关，是漏改文档
+```
+（同样形态共 7 行，恰好覆盖 TALLY_SITES 的 7 个条目：`README.md` ×2、`README-EN.md` ×2、
+`CLAUDE.md`、`docs/GUIDE.md`、`.github/workflows/validate.yml`。）
+
+#### 验证
+
+改前基线（临时副本，`git archive HEAD` 解出，2026-12-08 实测）：
+`check-structure.mjs` **exit 0**，汇总行为
+`✓ 已执行的 30 条检查全部通过（3 条只跑了一部分：另有 5 处因目标不存在而未覆盖）`
+（副本里 `rules/`、`spec-adr/` 等目录不在盘上，所以不是「无跳过」的措辞）。
+
+改后（同一副本应用本轮全部文档改动）实测 `check-structure.mjs` **exit 1**，
+且**只有**上面预告的两行红 —— 没有引入任何别的违规：
+
+```
+✗ 2 项违规：
+  [README.md] 第 68 行写「31 项检查」，实际 30 条（CHECK_NAMES）—— …
+  [README.md] 第 524 行写「31 项检查」，实际 30 条（CHECK_NAMES）—— …
+```
+
+**再模拟 gate 路落地**：在同一副本的 `check-config.mjs` 的 `CHECK_DOMAINS` 里加一行
+`checkClaimedNumbers: 'universal'`、`check-structure.mjs` 的 `CHECKS` 表里加同名空实现
+（只为对齐注册表，不模拟判据本体），`CHECK_NAMES.length` = 31，再跑门：
+
+```
+✓ 已执行的 31 条检查全部通过（3 条只跑了一部分：另有 5 处因目标不存在而未覆盖）
+```
+
+exit 0。即：**本轮改的六处 31 与 gate 路的 31 是对得上的**，集成时不需要再动这些数字
+（除非 gate 路最终没合入 —— 那时要把六处改回 30）。
+
+`node scripts/check-links.mjs` → `扫描 174 份 .md，检查 150 个相对链接，0 个断链`，exit 0。
+模板 JSON 经 `JSON.parse` 校验通过（`pre-write-gate.test.mjs` 的两条模板用例读的就是它）。
+
+`question-audit.test.mjs` 拟新增用例的负向验证（在临时副本里做，测试文件本身不归本路）：
+加入用例后 75/75 绿；把 `question-audit.mjs` 的 `ExitPlanMode` 分支条件改成
+`false &&`（等价于退回旧口径）→ **恰好该用例 1 条红**（74 pass / 1 fail），
+恢复后 75/75 绿。说明这条用例不是空断言。
+
+**没做 / 没验证的**：
+
+- `question-audit.test.mjs` 缺一条专属的「只含 ExitPlanMode」用例（该文件 0 处
+  `ExitPlanMode`）；现有覆盖只在 `pre-write-gate.test.mjs` 的跨模块对账两条用例里。
+  测试文件不归本文档路，用例规格已写进交付报告，由集成阶段落地。
+- README 的 13 处「2135」写点里 6 处完全没被核对（`README.md:478/:526/:551`、
+  `README-EN.md:186/:359/:408`）—— `checkTestCount` 每个条目只 `text.match()` 首个命中。
+  它们当前值正确，但下一次加测试仍会漂，归 DF-109 的 `checkClaimedNumbers` 覆盖面。
+  本轮未逐处改动，也未扩展门的核对范围。
+- **`README.md:526` / `README-EN.md:408` 的「2135」没改**：这是有意留的 —— 如果集成阶段
+  落地上面那条新用例，这些写点要一起变 2136；先改成 2136 会在用例没落地时变假。
+  集成时以门点名的 7 处为准一次改齐（见上文「测试条数联动」）。
+
 ### 2026-12-05 台账表把并列分类写成子集（DF-120）；`productRepo=false` 会静默跳过 12 条自管规矩（DF-121）
 
 #### DF-120：`observed-only` 不是 `allowed` 的子集
@@ -3132,7 +3461,7 @@ for (let i = 0; n < MB + Math.floor(Buffer.byteLength(ask) / 2); i++) {
   | 值 | 行为 |
   |---|---|
   | `0`（默认） | 判据不启用。**连 transcript 都不读** —— 测试里用一个会抛异常的 `getActivity` 钉住了这一点，而不是看代码里有没有 `if` |
-  | `N>0` | 第一次写之前必须已有 ≥N 个**不同**问题（`AskUserQuestion` + `ExitPlanMode`，判据实现是 `pre-write-gate.mjs` 的 `isAskToolName()`）。**三处判据并不统一**：`measure-ask-vs-tell.mjs` 用自己的 `ASK_TOOLS`（行为等价、实现不同），`question-audit.mjs` 主分支硬编码只认 `AskUserQuestion` —— 只有 `ExitPlanMode` 的会话，闸门数 1、审计数 0。**2026-11-20 验收判 FAIL 时指出**：本条此前写「三处一处口径」，那是假的；再往前一版写「与 question-audit.mjs 同口径」，也是假的 |
+  | `N>0` | 第一次写之前必须已有 ≥N 个**不同**问题（`AskUserQuestion` + `ExitPlanMode`，判据实现是 `pre-write-gate.mjs` 的 `isAskToolName()`）。**三处判据并不统一**：`measure-ask-vs-tell.mjs` 用自己的 `ASK_TOOLS`（行为等价、实现不同），`question-audit.mjs` 主分支硬编码只认 `AskUserQuestion` —— 只有 `ExitPlanMode` 的会话，闸门数 1、审计数 0。**2026-11-20 验收判 FAIL 时指出**：本条此前写「三处一处口径」，那是假的；再往前一版写「与 question-audit.mjs 同口径」，也是假的 **【2026-12-08 更正】本行后半句「主分支硬编码只认 AskUserQuestion / 审计数 0」在写下的同一提交 `53d007f` 里就不成立——该提交同时给 `question-audit.mjs` 加了 `ExitPlanMode` 分支并 import `isAskToolName()`；实测只含 `ExitPlanMode` 的 transcript 审计 `askCalls=1`。详见 [Unreleased] 2026-12-08 条目** |
   | 环境变量 | `OW_ASK_MIN_QUESTIONS` **优先于**配置文件（临时试跑用） |
 
   五条判据细节，每条都是判据的一部分：

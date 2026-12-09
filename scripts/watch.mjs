@@ -984,6 +984,11 @@ export function emptyState() {
     notified: {},
     budget: { day: null, sent: 0, sentLog: [], perSession: {} },
     muteUntil: null,
+    // 最近一轮 tick 里「判活见证 / 归属元数据写不进」的留痕（DF-107 读侧）。
+    // 它由 `runTick` **每轮覆盖写**（成功的一轮写空数组），所以它描述的是现状，
+    // 不是历史 —— `--health` 是另一个进程，看不到那一轮的日志与 summary，
+    // 只有落盘才能让它看见写侧的事故。
+    lastTickErrors: [],
   };
 }
 
@@ -1027,6 +1032,12 @@ export function loadState(dir, { logger = null, nowMs = Date.now() } = {}) {
   };
   if (!Array.isArray(state.budget.sentLog)) state.budget.sentLog = [];
   if (typeof state.budget.perSession !== 'object' || !state.budget.perSession) state.budget.perSession = {};
+  // `lastTickErrors` 是外来文件里的数据，**必须先验形状再用**（DF-107 读侧）。
+  // `loadState` 用 `{...base, ...parsed}` 合并，一个非数组值（手改、旧版本、写了一半的
+  // 文件）会原样进来；`healthCheck` 随后对它的迭代会在 `--health` 里抛 TypeError ——
+  // 那是把「看不见」换成「炸掉」，比原缺陷更坏。budget.sentLog / notified 同一条规矩。
+  if (!Array.isArray(state.lastTickErrors)) state.lastTickErrors = [];
+  else state.lastTickErrors = state.lastTickErrors.filter((e) => e && typeof e === 'object' && typeof e.msg === 'string');
 
   // 已通知条目会永久占据去重表。会话被清理后（Claude Code 会删临时 transcript），
   // 条目就再也不会被匹配到，只会让 state.json 一路膨胀。
@@ -2722,6 +2733,13 @@ export async function runTick({
   // **注意位置**：这里在 `const summary = {...}` 之后。第一版放早了 78 行，
   // 一跑就是 `ReferenceError: Cannot access 'summary' before initialization` ——
   // 探针当场抓到，也正是这条改动要证明的事（不会被静默吞掉）。
+  //
+  // **读侧（DF-107 后半）**：`--health` 是另一个进程，看不到这里的日志与 summary。
+  // 写侧只做到「不静默」还不够 —— 判活的依据写不出来时，健康判据必须能说出来，
+  // 否则它仍然拿旧见证报「没有在工作」。所以同一条消息也要落进 `state.lastTickErrors`
+  // （tick 末尾随 state.json 保存）。它是**覆盖写**：下一轮成功时被清空，
+  // 于是它描述的是现状，不是历史。
+  const tickErrors = [];
   if (claim.proc && claim.proc.ok === false) {
     const why = claim.proc.error || '未知原因';
     const msg = `proc-witness-write-failed: 判活见证写不进 ${claim.proc.path}`
@@ -2730,12 +2748,16 @@ export async function runTick({
       + '杀软扫描窗口、或该路径被建成了目录（EISDIR）。';
     if (log) log.error(msg);
     summary.errors = [...(summary.errors || []), new Error(msg)];
+    tickErrors.push({ kind: 'proc-witness-write-failed', at: new Date(nowMs).toISOString(), msg });
   }
   if (claim.ownerWriteError) {
     const msg = `owner-json-write-failed: ${claim.ownerWriteError}`
       + ' —— owner.json 是「这个目录现在归哪个进程」的元数据，写不进去时那一层信息就消失了。';
     if (log && typeof log.warn === 'function') log.warn(msg);
+    tickErrors.push({ kind: 'owner-json-write-failed', at: new Date(nowMs).toISOString(), msg });
   }
+  // 每轮覆盖写；没有事故时是空数组（清掉上一轮的留痕）。
+  state.lastTickErrors = tickErrors;
 
 
   // 「这一轮**正在跑**」的显式标记（DF-102）。
@@ -3435,6 +3457,50 @@ export async function healthCheck(state, { nowMs = Date.now(), periods = HEALTH_
         + ' —— 最后一份写的是「健康」，但那之后没有任何东西再写过它');
     }
   }
+  // 判活见证 / 归属元数据的**写侧事故**（DF-107 读侧）。
+  //
+  // 为什么必须在健康判据里：`--health` 与守护进程是**两个进程**。写侧把
+  // `proc-witness-write-failed` 记进了日志与 `summary.errors`，但那两样 `--health`
+  // 都看不到 —— 它能看到的只有磁盘上那份**可能是旧的** `proc.json`。
+  // 于是「这一轮没能把见证写出来」在健康检查里表现为一切正常，或更糟：
+  // 拿旧见证判出一个听起来很确定的「没有在工作」。这正是 DF-028 的形态
+  // （判据说得头头是道，依据的事实已经不存在），只不过换到了写侧。
+  //
+  // 判据：`runTick` 每轮把这一类错误**覆盖写**进 `state.lastTickErrors`
+  // （成功的一轮写空数组），所以这里读到非空 = **最近一轮**就发生过，不是陈年旧账。
+  // 读到就降级为不健康 —— 与 log 层同一个原则：健康检查必须能看见系统自己的故障。
+  //
+  // **形状校验在这里再做一遍**：`loadState` 已经验过，但 `doctor` 是直接
+  // `JSON.parse(state.json)` 后调本函数，不经过 `loadState`。对一个外来字段
+  // 直接 `.filter` / `.map`，坏文件会把「看不见」换成「`--health` 抛错」。
+  const tickErrors = Array.isArray(state && state.lastTickErrors)
+    ? state.lastTickErrors.filter((e) => e && typeof e === 'object' && typeof e.msg === 'string')
+    : [];
+  const witnessReasonCount = tickErrors.length;
+  if (tickErrors.length) {
+    // 年龄给 TUI 用：它的 checklist 把「没有 ageMs 的层」渲染成「从未」，
+    // 而这里要说的是「最近一轮（多久前）写失败」，不是「从来没写过」。
+    const atMs = Date.parse(String(tickErrors[0].at || ''));
+    layers.push({
+      name: 'witness',
+      verified: true,
+      stale: true,
+      at: typeof tickErrors[0].at === 'string' ? tickErrors[0].at : null,
+      // `lastAt` 是 doctor 通用渲染用的键；不填它 doctor 会把这一层印成「从未运行」，
+      // 而这恰恰是假话 —— 守护进程运行过，是**写**失败了。
+      lastAt: typeof tickErrors[0].at === 'string' ? tickErrors[0].at : null,
+      ageMs: Number.isFinite(atMs) ? Math.max(0, nowMs - atMs) : null,
+      kind: tickErrors.map((e) => e.kind || 'unknown').join(','),
+    });
+    for (const e of tickErrors) {
+      reasons.push(`witness：判活见证 / 归属元数据在上一轮 tick 没写进去 —— ${e.msg}`);
+    }
+  }
+  // 所有不健康理由都来自 witness 层 → 心跳本身可能是好的。
+  // 这个布尔让调用方（formatHealth / doctor / --inbox）**不必**去匹配中文措辞，
+  // 也能把「没有在工作」与「在工作但判活依据写不出来」分开说 —— 后者说成前者是假话。
+  const witnessOnly = witnessReasonCount > 0 && witnessReasonCount === reasons.length;
+
   // 进程层（DF-028）。**只在心跳已经停了的时候才说话。**
   //
   // 为什么不在健康时也报一句「进程还在」：healthy 时那一条提供零信息 ——
@@ -3450,7 +3516,11 @@ export async function healthCheck(state, { nowMs = Date.now(), periods = HEALTH_
   // 它是 `await` 的 —— 假判据可以是同步函数（`await` 非 Promise 是合法的），
   // 所以既有测试不必改写。
   let processVerdict;
-  if (reasons.length > 0 && procWitness !== undefined) {
+  // **`witnessOnly` 时不问进程死活**：`judgeProcess` 的措辞以「心跳已停」为前提
+  // （它只在心跳坏了才被调用，而这句话写在它的 `stuck` 分支里）。见证写失败、
+  // 但 jobs/probe 都在周期内时，心跳是**好的** —— 再问一遍进程层只会得到一句
+  // 「它卡住了，重启前先看日志」，那是本仓最反对的那种「依据不成立的确切结论」。
+  if (reasons.length > 0 && procWitness !== undefined && !witnessOnly) {
     processVerdict = await judge(procWitness, { nowMs });
     // **见证读不出 ≠ 见证不存在**（DF-107）。`readProcWitness` 把两者折成 null，
     // 而 `judgeProcess(null)` 的回答是「没有进程见证（proc.json 缺失…）」——
@@ -3473,7 +3543,7 @@ export async function healthCheck(state, { nowMs = Date.now(), periods = HEALTH_
     layers.push({ name: 'proc', verdict: processVerdict.verdict, alive: processVerdict.alive, reason: processVerdict.reason });
   }
 
-  return { healthy: reasons.length === 0, reasons, layers, process: processVerdict, inTick, tickAgeMs: hasTickMark ? nowMs - tickAt : null };
+  return { healthy: reasons.length === 0, reasons, layers, process: processVerdict, inTick, tickAgeMs: hasTickMark ? nowMs - tickAt : null, witnessOnly };
 }
 
 function fmtAge(ms) {
@@ -3505,6 +3575,13 @@ export function formatHealth(result) {
       // 日志层要回答的是「日志系统有没有坏」，不是「现在几百字节」。
       const what = l.stale ? `${l.kind || '故障'}${l.detail ? `（${l.detail}）` : ''}` : '正常';
       lines.push(`  ${mark} ${l.name.padEnd(6)} ${what}`);
+      continue;
+    }
+    if (l.name === 'witness') {
+      // 它没有周期（不是「多久没扫」而是「上一轮写没写成」），
+      // 套通用格式会印出「周期 0 秒（上限 0 秒）」—— 一个看起来精确的假数字。
+      const age = l.ageMs == null ? '' : ` 上次 ${fmtAge(l.ageMs)}前`;
+      lines.push(`  ✗ ${l.name.padEnd(6)} ${l.kind || '写失败'}${age}`);
       continue;
     }
     const age = l.ageMs == null ? '从未' : fmtAge(l.ageMs);
@@ -3541,6 +3618,17 @@ export function formatHealth(result) {
     }
   } else if (result.healthy) {
     lines.push('判定：运行中。所有层都在周期内。');
+  } else if (result.witnessOnly) {
+    // 心跳本身在周期内，坏的只是「判活见证 / 归属元数据写不出来」（DF-107 读侧）。
+    // 说成「没有在工作」是假话 —— 它在工作；说成健康也是假话 —— 判活的依据断了。
+    // 这正是本仓反复记的第三种状态：**判不了**，而处置既不是重启也不是等着。
+    lines.push('判定：**在工作，但判活见证写不出来**。');
+    for (const r of result.reasons) lines.push(`  - ${r}`);
+    lines.push('');
+    lines.push('影响：这个进程仍可能在正常跑，但 `--health` 判它死活所依据的见证已经不可信；');
+    lines.push('  进程若在此后退出，下一次 `--health` 会拿旧见证给出一个**看起来确定**的错误结论。');
+    lines.push('处置：先查写失败的原因（文件占用 EPERM/EBUSY、杀软扫描、磁盘满、路径被建成目录），');
+    lines.push('  修好之前**不要**根据「进程已退出 / 卡住了」的结论做重启决定。');
   } else {
     lines.push('判定：**没有在工作**。');
     for (const r of result.reasons) lines.push(`  - ${r}`);
@@ -3698,7 +3786,12 @@ async function main(argv) {
         });
         if (h && h.healthy === false) {
           console.log('');
-          console.log('↑ 这个「空」不可信：后台监视没有在工作。');
+          // 见证写失败的现场（DF-107 读侧）：心跳是好的，只是判活依据写不出来。
+          // 把它说成「没在工作」是假话；但这个「空」确实不可信 —— 它随时可能
+          // 变成「守护进程死了却看不出来」，处置也不同（查写失败，不是查进程）。
+          console.log(h.witnessOnly
+            ? '↑ 这个「空」不可信：后台监视还在跑，但**判活见证写不出来** —— 它此后退出时看不出来。'
+            : '↑ 这个「空」不可信：后台监视没有在工作。');
           for (const r of (h.reasons || [])) console.log(`  · ${typeof r === 'string' ? r : JSON.stringify(r)}`);
           console.log('  它没在写通知，所以这里当然什么都没有。要用**此刻的真实状态**，跑：');
           console.log('    node scripts/scan-sessions.mjs --days 1');

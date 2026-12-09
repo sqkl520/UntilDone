@@ -22,6 +22,7 @@ import {
 } from './check-config.mjs';
 import { countRegisteredTests } from './regression-count.mjs';
 import { quartetGaps, QUARTET_FIELDS } from './dispatch-quartet.mjs';
+import { scanClaimedNumbers } from './check-claimed-numbers.mjs';
 
 const ROOT = process.cwd();
 const violations = [];
@@ -1001,18 +1002,23 @@ function checkSyntax() {
  *  而且真把 state.json 写进了用户的 %LOCALAPPDATA%。每加一个副作用函数就要补一次
  *  黑名单，忘一次门就卡死。现在反过来：没登记就不调，登记这个动作本身就是一次审阅。 */
 const PROBE_ARGS = {
-  parseArgs: '[]', parseKeys: '"j"', parseKeysWithRest: '"j"',
-  judgeState: '{}', noveltyOf: '[]', signatureOf: '["Read", {}]',
-  // 2026-11-16 delta 接到 scan 行上：两个都是纯函数。
+  parseArgs: '[]', parseKeys: '["j"]', parseKeysWithRest: '["j"]',
+  // `judgeState` 只解构一个对象；`noveltyOf` / `heartbeatThreshold` 读 `calls.length`
+  // 与 `gapsMs.length` —— 零参数调用会让它们对着 `undefined` 取 `.length`。
+  // 2026-12-07 修探针 arity（DF-122）后这三条第一次真的被调用，暴露了旧参数
+  // 全靠「多包一层数组」碰巧不炸：`judgeState` 收到的是 `[{}]`，解构出
+  // `sessionState: undefined` 才「通过」；零参数则直接 TypeError。
+  judgeState: '[{ sessionState: null, waitingFor: null, calls: [], gapsMs: [], now: 0 }]',
+  noveltyOf: '[[]]', signatureOf: '["Read", {}]',  // 2026-11-16 delta 接到 scan 行上：两个都是纯函数。
   // `deltaFieldOf` 空输入返回 null；`tailWindowOf` 空输入返回 { tail: [], truncated: false }。
   // 探针只喂最小可构造输入，正确性由 state-model.test.mjs 的五条负向用例守。
   deltaFieldOf: '[{}]', tailWindowOf: '[{}, 1]',
-  normalizeBash: '"x"', heartbeatThreshold: '[]', isPersistentChange: '["Bash", {}]',
-  displayWidth: '"x"', padDisplay: '["x", 1]', paint: '["x", "red", false]',
+  normalizeBash: '["x"]', heartbeatThreshold: '[[]]', isPersistentChange: '["Bash", {}]',
+  displayWidth: '["x"]', padDisplay: '["x", 1]', paint: '["x", "red", false]',
   badge: '["PRODUCING", false]', colorEnabled: '[{ isTTY: false }]',
-  stripAnsi: '"x"', sanitize: '"x"', truncateToWidth: '["x", 1]',
+  stripAnsi: '["x"]', sanitize: '["x"]', truncateToWidth: '["x", 1]',
   wrapToWidth: '["x", 1]', buildDraft: '[{}]', detailLines: '[{}, 80, false]',
-  stripLongStrings: '"x"', collectSubagentFiles: '["/nonexistent"]',
+  stripLongStrings: '["x"]', collectSubagentFiles: '["/nonexistent"]',
   stateCounts: '[[]]', listRow: '[{}, 80, false, false]',
   columnHeaderLine: '[80]', listHeaderLine: '[1, 80, []]',
   usage: '[]', fmtDur: '[1]', fmtNovelty: '[0.5]', projectLabel: '["a-b"]',
@@ -1021,10 +1027,11 @@ const PROBE_ARGS = {
   // DF-024：跨 state 的会话级收敛。纯函数，给两条同会话不同 state 的候选即可。
   convergeBySession: '[[{ sessionId: "s", state: "ASKED", reason: "x" }, { sessionId: "s", state: "WAITING", reason: "y" }]]',
   // measure-interventions.mjs（2026-11-11 人工介入基线）：全部纯函数，参数取最小可构造输入。
-  // eachLine / analyzeTranscript / formatReport 读盘，用不存在的路径——空文件返回 0 行，
-  // 不存在的路径在 analyzeTranscript 里会抛，外面 checkImportable 会吞掉（它只关心 ReferenceError）。
+  // eachLine / analyzeTranscript 读盘，用不存在的路径——空文件返回 0 行。
+  // （2026-12-09 DF-122 之前这里写着「会抛，由 checkImportable 吞掉」——那是在描述
+  //   旧行为：吞异常。现在任何异常都会被记为失败，这三个读盘函数实测都不抛。）
   userText: '[{}]', humanTurnText: '[{}]', isInterrupt: '[{}]', assistantStop: '[{}]',
-  askedUser: '[{}]', isAskAnswer: '[{}]', classifyHumanMessage: '"继续"',
+  askedUser: '[{}]', isAskAnswer: '[{}]', classifyHumanMessage: '["继续"]',
   avoidabilityOf: '[{ type: "nudge", text: "继续", afterStop: "end_turn" }]',
   percentile: '[[1, 2, 3], 0.5]',
   // compute-metrics.mjs（2026-11-23 走量指标）：判据层全是纯函数，探针取最小可构造输入。
@@ -1033,13 +1040,12 @@ const PROBE_ARGS = {
   // `attemptsToPass` / `census` / `buildReport` / `formatReport` 全登记在这里。
   foldUsage: '[[]]', parseAnchor: '[""]', checkC2: '[{}]',
   checkAnchorResolvable: '[{}, { root: "/nonexistent-ow-probe", readFile: () => "" }]',
-  findVerdicts: '[[]]', declaredOrdinal: '""', claimsPriorFail: '""', acSetOf: '""',
+  findVerdicts: '[[]]', declaredOrdinal: '[""]', claimsPriorFail: '[""]', acSetOf: '[""]',
   verdictChains: '[[]]', attemptsToPass: '[[]]', census: '[[]]',
   countAcceptanceWork: '[[]]', pairAgentCalls: '[[], []]',
-  buildReport: '[{}]', formatReport: '[{ metrics: [], dedupeKeys: { tokens: "m", calls: "t" }, minNForRate: 30 }]',
+  buildReport: '[{}]',
   eachLine: '["/nonexistent-ow-probe", (l) => l]',
   analyzeTranscript: '["/nonexistent-ow-probe"]',
-  formatReport: '[{ days: 1, root: "/x", summary: { totals: { sessions: 0, humanTurns: 0, assistantStops: 0, interventions: 0, byType: {}, byAvoidability: {} }, distribution: { all: {}, active: {} }, rates: {}, sessionsWithIntervention: 0, perSession: [] } }]',
   defaultRoot: '[]',
   // project-commands.mjs / stop-verify-hook.mjs（2026-11-12 Stop hook 验证闸）。
   // 参数一律取最小可构造输入：不存在的路径 / 空对象 / 空串。目的是让「导出但调用即炸」
@@ -1047,10 +1053,10 @@ const PROBE_ARGS = {
   // 记账函数（appendLog / bumpBlockCount / …）在这里只会走到「读完发现没东西就返回」，
   // 不会写进用户的 %LOCALAPPDATA%：它们各自的 env 覆盖参数取不到真实路径。
   readCapped: '["/nonexistent-ow-probe", 64]',
-  pickNpmScripts: '""', pickMaven: '""', pickGradle: '""', pickCargo: '""', pickGo: '""',
+  pickNpmScripts: '[""]', pickMaven: '[""]', pickGradle: '[""]', pickCargo: '[""]', pickGo: '[""]',
   pickPython: '[{}]', pickDotnet: '[false, false]',
   detectProjectCommands: '["/nonexistent-ow-probe"]', commandHint: '[{}]',
-  modeOf: '[{}]', parseHookInput: '""', resolveAssistantText: '[{}, []]',
+  modeOf: '[{}]', parseHookInput: '[""]', resolveAssistantText: '[{}, []]',
   decide: '[{ input: {}, records: [] }]', buildReason: '[{}]',
   logPathFor: '[{}]', statePathFor: '[{}]', readBlockCount: '["s", { env: {} }]',
   // 2026-11-16 用户叫停三层：全部纯读，无副作用。
@@ -1081,22 +1087,22 @@ const PROBE_ARGS = {
   // 空 records / 空文本 / 不可写路径都必须安全返回。sampleLogEnabled 读命令行，
   // 给空 argv 走默认「开」。
   SAMPLE_TEXT_LIMIT: '[]', samplePathFor: '[{}]', sampleLogEnabled: '[{}, []]',
-  toolSummaryOf: '[[]]', rawFamilyHits: '""',
+  toolSummaryOf: '[[]]', rawFamilyHits: '[""]',
   buildSample: '[{}]', appendSample: '[{}, { OVERWATCH_STOP_VERIFY_SAMPLES: _sandbox + "/s.jsonl" }]',
   // analyze-hook-samples.mjs（2026-11-13）：放行样本的分布分析。全部只读，探针取最小输入。
   // 读盘的两个用不存在的路径 —— 返回空样本是它的正常路径，正好验「空文件不报错」。
   COLON_COMPLETION_RE: '[]', COMPLETION_ANY_RE: '[]',
-  completionShapeOf: '""', clusterOf: '[{}]', suspectOf: '[{}]', strongSuspectOf: '[{}]',
-  formatReport: '[{}, {}]', topSuspects: '[{}, 0]', defaultSamplesPath: '[{}]',
-  parseSampleLines: '""', loadSamples: '["/nonexistent-ow-samples.jsonl"]',
+  completionShapeOf: '[""]', clusterOf: '[{}]', suspectOf: '[{}]', strongSuspectOf: '[{}]',
+  topSuspects: '[{}, 0]', defaultSamplesPath: '[{}]',
+  parseSampleLines: '[""]', loadSamples: '["/nonexistent-ow-samples.jsonl"]',
   statLine: '["x", 0, ""]',
   emptyState: '[]', recordSent: '[{}, "sid", 0]',
   diffProbe: '[{}, {}]', foldProbe: '[{}, {}]',
   canNotify: '[{}, "sid", 0]', candidatesFromScan: '[[]]',
-  escapeXml: '"x"', sanitizeTag: '"x"', recalibrateWeights: '[{}]',
+  escapeXml: '["x"]', sanitizeTag: '["x"]', recalibrateWeights: '[{}]',
   textOf: '[{}]', buildPayloadXml: '["t", "b", "g"]',
-  lastPermissionMode: '[]', parseAskAnswers: '""', relevanceOf: '["a", ["b"]]',
-  answerIsNegative: '""', findEarlierMatch: '["a", ["b"]]', classifyStop: '[{}]',
+  lastPermissionMode: '[]', parseAskAnswers: '[""]', relevanceOf: '["a", ["b"]]',
+  answerIsNegative: '[""]', findEarlierMatch: '["a", ["b"]]', classifyStop: '[{}]',
   findStopPoint: '[[]]', formatStats: '[{}]',
   // classify-stop.mjs / watch.mjs：未闭合等待型 tool_use 的锚点（2026-11-09 去重修复）。
   // 两者都是纯的：空记录返回 []、不存在的路径返回 null。
@@ -1116,7 +1122,7 @@ const PROBE_ARGS = {
   // replay-observe.mjs：回放脚本的纯函数。参数取最小可构造输入，
   // 目的是让「导出但调用即炸」（ReferenceError）在结构门就暴露。
   nextTick: '[0, 0]', callsUpTo: '[[0, 1], 0]', gapsOf: '[[]]',
-  capText: '"x"', compactRecord: '[{}]', isToolResultOnly: '[{}]',
+  capText: '["x"]', compactRecord: '[{}]', isToolResultOnly: '[{}]',
   originKindOf: '[{}]', pct: '[1, 2]', buildSessionStops: '[[]]',
   sliceStops: '[[], []]', stateAt: '[{ ts: [], calls: [] }, 0]',
   observeStop: '[{ ts: [], calls: [] }, { t0: 0, after: [] }, 0]',
@@ -1124,7 +1130,7 @@ const PROBE_ARGS = {
   rewatchSuppressed: '[[], {}]', renderStats: '[[]]',
   // stop-signals.mjs：判据全部是纯函数，参数取最小可构造输入。
   // 目的同上——让「导出但调用即炸」在结构门就暴露，而不是等到报告写完才发现。
-  readSlice: '["/nonexistent", 0, 8]', parseRecords: '""',
+  readSlice: '["/nonexistent", 0, 8]', parseRecords: '[""]',
   readTail: '["/nonexistent"]', readHead: '["/nonexistent"]',
   endsWithoutToolUse: '[[]]', errorOf: '[{}]', hasRecentError: '[[]]',
   toolFingerprint: '["Read", {}]', toolCallSequence: '[[]]', detectLoop: '[[]]',
@@ -1137,48 +1143,48 @@ const PROBE_ARGS = {
   // 两个目录名常量是字符串，不是函数 —— 见 INTENTIONALLY_PROBED_FREE。
   // stop-delta.mjs（2026-11-16 交还 delta）：判据层全是纯函数，探针取最小可构造输入。
   // 空记录 / 空文本 / 空数组都必须安全返回 —— 一个没有内容的会话不该让报告崩掉。
-  computeDelta: '[{}]', summarizeDelta: '[[]]', deltaSlotsOf: '""',
+  computeDelta: '[{}]', summarizeDelta: '[[]]', deltaSlotsOf: '[""]',
   // 2026-11-16 异常认识与真人判据下沉（打破导入环）。全部纯函数。
   isHumanMessage: '[{}]', errorOf: '[{}]', lastErrorIndex: '[[]]',
   changeSetOf: '[[], {}]', lastHumanIndex: '[[]]',
   // verify-claims.mjs：断言 vs 证据配对。全部是纯函数，参数取最小可构造输入。
   // 目的是让「导出但调用即炸」在结构门暴露，而不是等到对 1.5 GB 语料跑完才发现。
-  detectClaims: '""', findEvidence: '[[], "test-count"]', classifyEvidence: '[{}]',
-  splitSentences: '""', stripQuoted: '""', isNegated: '""', isInterrogative: '""',
+  detectClaims: '[""]', findEvidence: '[[], "test-count"]', classifyEvidence: '[{}]',
+  splitSentences: '[""]', stripQuoted: '[""]', isNegated: '[""]', isInterrogative: '[""]',
   // 原话还原（2026-11-14）：切句带位置 + 不切断行内代码的截断。两者都是纯函数。
-  splitSentenceSpans: '""', truncateQuote: '["x", []]', quoteRangeOf: '["x", {}, []]',
-  isSpeculative: '""', lastAssistantText: '[[]]', buildEvidenceIndex: '[[]]',
-  claimedCount: '""', readBack: '["/nonexistent"]', readTailRecords: '["/nonexistent"]',
+  splitSentenceSpans: '[""]', truncateQuote: '["x", []]', quoteRangeOf: '["x", {}, []]',
+  isSpeculative: '[""]', lastAssistantText: '[[]]', buildEvidenceIndex: '[[]]',
+  claimedCount: '[""]', readBack: '["/nonexistent"]', readTailRecords: '["/nonexistent"]',
   listSessions: '["/nonexistent"]', enoughForClaim: '[[]]', enoughForClaims: '[[], []]',
-  evidenceSufficient: '[{}, {}]', normalizeCommand: '""', isTestCommand: '""',
-  isBuildCommand: '""', isMutatingCommand: '""', editKindOf: '""', resultText: '[{}]',
-  parseLines: '""', subagentFiles: '[{}]', summarizeClaims: '[[]]',
+  evidenceSufficient: '[{}, {}]', normalizeCommand: '[""]', isTestCommand: '[""]',
+  isBuildCommand: '[""]', isMutatingCommand: '[""]', editKindOf: '[""]', resultText: '[{}]',
+  parseLines: '[""]', subagentFiles: '[{}]', summarizeClaims: '[[]]',
   // 三个断言识别缺陷的修复（2026-11-13）：假设/间接疑问判据 + 中文族名。
   // 探针取最小输入 —— 空字符串、空匹配，要求「不抛且给出人话」。
   matchesOf: '[/x/, ""]', clauseAt: '["", 0]', isHypotheticalMatch: '["", null]',
-  familyName: '""', activityName: '""',
+  familyName: '[""]', activityName: '[""]',
   scanSession: '[{"path":"/nonexistent","project":"p","sessionId":"s","mtimeMs":0,"size":0}]',
   // verify-claims.mjs 的产品化层（2026-11-05）：CLI 参数、输出渲染、时间线。
   // 这一层的职责只是「把已经判好的结论说成人话」，**不许改判**；
   // 探针照样逐条实际调用，让「导出了但调用即炸」在结构门就暴露。
   timeOf: '[[], 0]', attemptTimes: '[[], []]', evidenceTimeline: '[{}, []]',
-  fmtClock: '""', verdictIcon: '""', evidenceSentence: '[{}]', adviceFor: '[{}]',
+  fmtClock: '[""]', verdictIcon: '[""]', evidenceSentence: '[{}]', adviceFor: '[{}]',
   // 「该重跑什么」的溯源链（2026-11-13）。probe 用空对象：没有 claim / evidence 时
   // 必须走到「认不出」那一档而不是抛异常 —— 这正是它对坏输入的唯一要求。
   recoveryCommandFor: '[{}]', actualCommandFor: '[{}, "test-count"]', shortenCommand: '["", null]',
   // 「笼统完成声明」的验证判据（2026-11-13）。和 isTestCommand / isBuildCommand 同一层：
   // 给一条命令，答「它算不算做过一次检查」。冒烟输入取一条只读命令，必须返回 false。
-  isVerificationCommand: '"ls -la"',
+  isVerificationCommand: '["ls -la"]',
   // DF-058（2026-11-24）：空输出与只读否决。三个纯函数，各喂一个**最小且能区分**的输入。
   // `isSilentOutput` 喂空串 → true；`isSilentByDesign` 喂 `node --check` → true；
   // `isReadOnlyCommand` 喂 `grep foo check.mjs` → true。喂能命中的输入是有意的：
   // 探针要证明「函数被真的调起来且走得到 true 分支」，全喂 false 形态两个实现都能过。
-  isSilentOutput: '""', isSilentByDesign: '"node --check a.mjs"', isReadOnlyCommand: '"grep -n foo check-x.mjs"',
+  isSilentOutput: '[""]', isSilentByDesign: '["node --check a.mjs"]', isReadOnlyCommand: '["grep -n foo check-x.mjs"]',
   // compose-agent-prompt.mjs（2026-11-14 提示词分层拼装）：判定层全部纯函数，
   // 参数取最小可构造输入。读盘的几个用不存在的路径 / 空数组——「什么都没有」
   // 是它们的正常分支，正好顺带验一遍空而不炸。main 以外的副作用只有 appendFileSync，
   // 而它只在 CLI 的 compose 分支里被调用，结构门不会走到。
-  parseFrontmatter: '""', roleTools: '""',
+  parseFrontmatter: '[""]', roleTools: '[""]',
   // roles.mjs（2026-11-21，DF-044）：角色注册表。判定层全是纯函数，
   // 探针参数取最小可构造输入；读盘的三个（`discoverRoles` / `agentPrefixFrom` /
   // `defaultRoles`）用不存在的路径 —— 「目录不在」是它们的正常分支，
@@ -1187,7 +1193,7 @@ const PROBE_ARGS = {
   agentPrefixFrom: '["/nonexistent-ow-root"]',
   // 按根求值的注册表（2026-11-21）：`null` = 「只认框架」，不需要任何项目在盘上；
   // 这也是它最该验的分支（框架兜底），项目分支由 roles.test.mjs 端到端覆盖。
-  rolesFor: '[null]', capabilitiesFor: '[null]', rolesDirFor: '"/nonexistent-ow-root"',
+  rolesFor: '[null]', capabilitiesFor: '[null]', rolesDirFor: '["/nonexistent-ow-root"]',
   sourceText: '[{ source: "framework", dir: "/nonexistent-ow-agents", roles: [] }]',
   // `AGENTS_DIR` 常量在 DF-062 里换成了按包根探测的两个函数：
   //   · `agentsDirCandidates` 是纯字符串拼接，喂一个不存在的包根即可；
@@ -1199,18 +1205,18 @@ const PROBE_ARGS = {
   //     根下（`./x`）、根外（`<abs>/x`）、空串（`(无)`）。
   probeAgentsDir: '["/nonexistent-ow-pkg"]',
   displayPath: '["/nonexistent-ow-probe/.claude/agents", "/nonexistent-ow-root"]',
-  idFromName: '"x"', truthyFlag: '""', readonlyOf: '[{}]', bashScopeOf: '[{}]',
+  idFromName: '["x"]', truthyFlag: '[""]', readonlyOf: '[{}]', bashScopeOf: '[{}]',
   resolveRole: '[[]]', roleIndex: '[[]]', labelOf: '[[]]', nameOf: '[[]]',
-  extractCommands: '""', classifyRequirement: '""', requiredTools: '[[]]',
-  stopConditionProblem: '""',
+  extractCommands: '[""]', classifyRequirement: '[""]', requiredTools: '[[]]',
+  stopConditionProblem: '[""]',
   // 契约 §8.2 的失败通知判据（2026-11-23）：渲染函数喂合法类别、判据函数喂空串。
   // 两个都是纯函数，空输入必须安全返回（`failureNoticeProblem("")` 返回 null =
   // 「首轮没有通知」，那是正常分支）。
-  failureNoticeText: '"acceptance"', failureNoticeProblem: '""',
+  failureNoticeText: '["acceptance"]', failureNoticeProblem: '[""]',
   checkPromptSpec: '[{}]',
   fillDispatchTemplate: '["", {}]', composePrompt: '[{}]',
   deriveInjected: '[{ root: "/nonexistent-ow-probe" }]',
-  normalizeForHash: '""', promptHash: '""', makePromptRow: '[{ run: "r", task: "t", hash: "h", bytes: 0 }]',
+  normalizeForHash: '[""]', promptHash: '[""]', makePromptRow: '[{ run: "r", task: "t", hash: "h", bytes: 0 }]',
   firstUserText: '[[]]',
   verifyPrompts: '[{ rows: [], sessionPath: "/nonexistent-ow-probe" }]',
   renderSessionBlock: '[{}]', attemptTime: '[{}, 0]', renderMarkdown: '[[]]',
@@ -1234,10 +1240,9 @@ const PROBE_ARGS = {
   ledgerRoot: '[{}]',
   // measure-execution-phase.mjs（2026-11-14 执行期中断测量）：全部纯函数。
   // 参数一律取最小可构造输入（空对象 / 空串 / 空数组），让「导出但调用即炸」
-  // 在结构门暴露。analyzeFile 用不存在的路径——它会抛，由 checkImportable 吞掉
-  // （它只关心 ReferenceError）。run / formatReport 的完整正确性由
-  // measure-execution-phase.test.mjs 的小目录用例覆盖。
-  normToolName: '""', isWriteCall: '["Bash", { command: "ls" }]', isReadCall: '["Bash", { command: "ls" }]',
+  // 在结构门暴露。analyzeFile 用不存在的路径（实测不抛，返回空会话）。
+  // run / formatReport 的完整正确性由 measure-execution-phase.test.mjs 的小目录用例覆盖。
+  normToolName: '[""]', isWriteCall: '["Bash", { command: "ls" }]', isReadCall: '["Bash", { command: "ls" }]',
   optionLabels: '[[]]', questionsOf: '[{}]', classifyAnswer: '[{ options: [] }, ""]',
   createAccumulator: '[]', absorbRecord: '[{}, {}]',
   finalizeSession: '[{}, { path: "/x", bytes: 0, mtimeMs: 0 }]',
@@ -1248,19 +1253,18 @@ const PROBE_ARGS = {
   fnv1a: '[1, "x"]', recordSignature: '[{}]', analyzeFile: '["/nonexistent-ow-probe"]',
   // measure-intervention-cost.mjs（2026-11-14 中断代价测量）：全部纯函数。
   // 参数一律取最小可构造输入（空串 / 空数组 / 空对象），让「导出但调用即炸」
-  // 在结构门暴露。readSessionDetail 用不存在的路径——它会抛，由 checkImportable
-  // 吞掉（它只关心 ReferenceError）。run / formatReport 的完整正确性由
-  // measure-intervention-cost.test.mjs 的小目录用例覆盖。
-  normPath: '"x"', isReworkDemand: '""', undoEvents: '[[]]',
+  // 在结构门暴露。readSessionDetail 用不存在的路径（实测不抛，返回空会话）。
+  // run / formatReport 的完整正确性由 measure-intervention-cost.test.mjs 的小目录用例覆盖。
+  normPath: '["x"]', isReworkDemand: '[""]', undoEvents: '[[]]',
   commonPrefixLen: '[[], []]', dedupeResumeForks: '[[]]',
   readSessionDetail: '["/nonexistent-ow-probe"]', sessionCost: '[{ writes: [], humans: [], asks: [], seq: [], path: "/x", bytes: 0 }]',
   undoAroundInterruptions: '[{ writes: [], humans: [] }]', density: '[[], "x"]',
   groupRow: '[[]]', stratified: '[[]]',
   // measure-ask-vs-tell.mjs（2026-11-14 主指标重定义）：全部纯函数，参数取最小可构造输入。
-  // readAskTimeline / cwdOf 读盘，用不存在的路径——readAskTimeline 会抛，由
-  // checkImportable 吞掉（它只关心 ReferenceError）；cwdOf 自己 catch 后返回空串。
-  // run / formatReport 要全量扫 2.1 GB，登记在 INTENTIONALLY_PROBED_FREE。
-  isAskCall: '"AskUserQuestion"', classifyExecHuman: '"继续"', isCostly: '"继续"',
+  // readAskTimeline / cwdOf 读盘，用不存在的路径（readAskTimeline 实测不抛、返回空时间线；
+  // cwdOf 自己 catch 后返回空串）。run / formatReport 要全量扫 2.1 GB，
+  // 登记在 INTENTIONALLY_PROBED_FREE。
+  isAskCall: '["AskUserQuestion"]', classifyExecHuman: '["继续"]', isCostly: '["继续"]',
   readAskTimeline: '["/nonexistent-ow-probe"]',
   sessionRow: '[{ writes: [], humans: [], asks: [], seq: [], path: "/x", bytes: 0 }, { execTools: 0 }]',
   countOf: '[[], ["correction"]]', perSessionDensity: '[[]]', cleanRate: '[[]]',
@@ -1268,17 +1272,17 @@ const PROBE_ARGS = {
   matchedOnWork: '[[], []]', stratifyByWork: '[[]]',
   // tui-theme.mjs 的宽度算法（2026-11-05 宽度表修复）：Unicode 官方数据 + grapheme 聚类。
   // 参数取最小可构造输入，让「导出了但调用即炸」在结构门就暴露。
-  codePointWidth: '"a"', truncateDisplay: '["x", 5]', hasColor: '"red"',
+  codePointWidth: '["a"]', truncateDisplay: '["x", 5]', hasColor: '["red"]',
   segmenterAvailable: '[]', unknownColors: '[]', resetUnknownColors: '[]',
   setColorWarn: '[null]',
   // scan-sessions.mjs 的三源合并（2026-11-05）：--days 判据改为 transcript 内部时间。
-  lastActivityOf: '[[]]', jobStateToState: '"blocked"', jobToRow: '[{}, 0]',
+  lastActivityOf: '[[]]', jobStateToState: '["blocked"]', jobToRow: '[{}, 0]',
   mergeJobRows: '[[], [], 0]', windowLabel: '[3]',
   // 跨层去重的两个纯函数：空参数必须安全返回，不抛。
   scanCrossLayerFingerprint: '[{}]', hostFieldsOf: '[null]',
   // gen-width-table.mjs：从 scripts/data 下的 Unicode 原始数据生成宽度表。
   // 纯函数，参数取空输入即可跑通（readData 读的是仓库内已提交的数据文件）。
-  parseUcdRanges: '""', parseEastAsianWidth: '""', parseEmojiPresentation: '""',
+  parseUcdRanges: '[""]', parseEastAsianWidth: '[""]', parseEmojiPresentation: '[""]',
   mergeRanges: '[[]]', countCovered: '[[]]', renderModule: '[{}]',
   tableStats: '[{}]', readData: '[]',
   // tui-layout.mjs（2026-11-10 TUI 重做）：布局数学。参数取最小可构造输入，
@@ -1294,7 +1298,7 @@ const PROBE_ARGS = {
   ageLimitOf: '[{}]', ageSecOf: '[{}, null]', staleOf: '[{}]',
   stoppedSummary: '[[]]', sectionTitle: '["x", 0]',
   checklistRows: '[{}]', footerParts: '[{}]', actionCell: '[{}]', nearText: '[{}]',
-  titleOf: '[{}]', shortPath: '""', runningColumns: '[80, {}]',
+  titleOf: '[{}]', shortPath: '[""]', runningColumns: '[80, {}]',
   runningRowOf: '[{}, { cols: 80 }]', actionRowOf: '[{}, { cols: 80 }]',
   sectionHeaderLine: '["x", 0, 80, ""]', checklistLine: '[{}, { cols: 80 }]',
   verdictLine: '[[], 80, ""]',
@@ -1342,7 +1346,7 @@ const PROBE_ARGS = {
   // 「导出的函数真的能被调起来」）。合法/非法两条路径都覆盖，才不会出现
   // 「把校验改成恒真，结构门却照样绿」。
   checkOutputs: '[{ shape: "artifact", outputs: ["docs/a.md"] }]',
-  outputPathError: '"docs/a.md"', outputPathKey: '"docs/a.md"',
+  outputPathError: '["docs/a.md"]', outputPathKey: '["docs/a.md"]',
   // 复杂度声明解析：三种输入覆盖三条分支（complex / simple / 未声明）。
   // 「两个都给」的冲突分支由 `--complex --simple` 的 CLI 用例覆盖 —— 探针只求
   // 「导出的函数真能被调起来」，不求在这里覆盖全部分支。
@@ -1367,13 +1371,13 @@ const PROBE_ARGS = {
   configOf: '[{}]', defaultConfig: '[]', markerPathFor: '["/nonexistent-ow-probe"]',
   denialPathFor: '["/nonexistent-ow-probe"]', pathKeyOf: '""',
   isGateOwnedPath: '["/nonexistent-ow-probe/.claude/.ow-read-done", "/nonexistent-ow-probe"]',
-  powershellWriteScan: '"Get-Content a.txt"',
+  powershellWriteScan: '["Get-Content a.txt"]',
   writeIntentOf: '["Read", {}, "/nonexistent-ow-probe"]',
   readTranscriptReads: '["/nonexistent-ow-probe"]',
   // 2026-11-14 从 readTranscriptReads 抽出的纯解析层，重放器与闸门共用：
   // 提取纯函数让「同构」从声称变成保证，见 probe-parser-divergence.mjs。
   readPathsOfToolUse: '["Read", { file_path: "/nonexistent-ow-probe" }]',
-  readPathsInTranscriptText: '""',
+  readPathsInTranscriptText: '[""]',
   readMarker: '["/nonexistent-ow-probe"]',
   writeMarker: '["/nonexistent-ow-probe/.claude/.ow-read-done", { sessionId: "probe" }]',
   markerValidity: '[{ marker: { exists: false }, secret: null }, { session_id: "probe" }]',
@@ -1404,15 +1408,15 @@ const PROBE_ARGS = {
   // published-paths.mjs（`DF-039`）：判据是纯函数，探针取最小可构造输入。
   // 给一个**不含任何路径**的短串：「没有命中」是它们的正常分支，正好顺带验一遍；
   // 正确性（能不能抓到 / 会不会误放行）由 published-paths.test.mjs 逐条钉。
-  normalizePathHit: '"x"',
-  pathKeyOf: '"x"',
+  normalizePathHit: '["x"]',
+  pathKeyOf: '["x"]',
   isPlaceholderPath: '["D:\\\\x"]',
-  findAbsolutePaths: '"no paths here"',
-  publishedPathViolations: '"line one\\nline two"',
+  findAbsolutePaths: '["no paths here"]',
+  publishedPathViolations: '["line one\\nline two"]',
   // 2026-11-21 第二轮：已知本机标识符判据。探针给一个**不含任何中文**的串 ——
   // 「没有命中」是它的正常分支；命中路径由 published-paths.test.mjs 用假名字钉。
-  knownIdentifierKeyOf: '"probe"',
-  findKnownIdentifiers: '"no identifiers here"',
+  knownIdentifierKeyOf: '["probe"]',
+  findKnownIdentifiers: '["no identifiers here"]',
 
   // link-check.mjs（`DF-040`：文档相对链接的唯一判据）。
   // 纯函数给最小可构造输入：一段不含任何链接的文本必须安全返回空结果。
@@ -1420,8 +1424,8 @@ const PROBE_ARGS = {
   // 它们会 spawn git、并遍历整仓 170 份 .md —— 那正是「把跑一遍放进硬门」的灾难
   // （同 checkDocCommands 上方的理由）。它们的正确性由 link-check.test.mjs
   // 的临时目录端到端用例覆盖，`scanLinks` 也在那里用小目录真的跑一遍。
-  stripCode: '"```\\nx\\n```"', slugifyAnchor: '"🚀 30 秒上手"',
-  anchorsOf: '"# x"', isExternalLink: '"https://x"', linkOccurrences: '"no links"',
+  stripCode: '["```\\nx\\n```"]', slugifyAnchor: '["🚀 30 秒上手"]',
+  anchorsOf: '["# x"]', isExternalLink: '["https://x"]', linkOccurrences: '["no links"]',
   describeBroken: '[{ file: "a.md", link: "b.md", line: 1, kind: "MISSING" }]',
   checkFileLinks: '[{ root: "/nonexistent-ow-probe", file: "a.md", text: "no links" }]',
 
@@ -1432,9 +1436,9 @@ const PROBE_ARGS = {
   // 名字在别的模块已有同形探针（探针按名字命中**所有**模块），不重复登记。
   // 全量扫描（buildReport / main）要读 2GB 语料，登记在 INTENTIONALLY_PROBED_FREE。
   isSandbox: '[{}]', eachLineOffset: '["/nonexistent-ow-probe", () => {}]',
-  verbsOf: '""',
+  verbsOf: '[""]',
   gateReadsOf: '["Read", {}]', broadReadsOf: '["Read", {}]',
-  gateReadPathsInText: '""', tailGateReads: '["/nonexistent-ow-probe", 0]',
+  gateReadPathsInText: '[""]', tailGateReads: '["/nonexistent-ow-probe", 0]',
   structuralKind: '[{}]',
   verdict: '[{ firstWrite: { name: "Write", input: {} }, cwd: "/x" }]',
   GATE_READ_VERBS: '[]', STRUCT_VERBS: '[]', CONTENT_VERBS: '[]', STRUCT_TOOLS: '[]',
@@ -1453,31 +1457,30 @@ const PROBE_ARGS = {
   // （含「验收 PASS 但红队 BLOCK → BLOCKED」这条两件事都成立的主用例）。
   // 五个枚举是数据，不是函数。
   deliverVerdict: '[{}]',
-  parseAcceptorVerdict: '""',
+  parseAcceptorVerdict: '[""]',
   classifyEvidence: '[{}]',
   redteamItemProblems: '[{}]',
-  coverageProblems: '""',
-  isAnchored: '""',
+  coverageProblems: '[""]',
+  isAnchored: '[""]',
   // 2026-11-23（DF-080）：收活读报告的两个入口。空串 / 空报告是它们的正常分支
   // —— 「读不到一张表」必须返回空清单 + problems，而不是抛。
-  parseRedteamReport: '""',
-  deviationRefsFrom: '""',
+  parseRedteamReport: '[""]',
+  deviationRefsFrom: '[""]',
 
   // dispatch-quartet.mjs（2026-11-23，P0-1 第二项）：返回格式的解析判据，全是纯函数。
   // 参数取最小可构造输入 —— 空串 / 空数组 —— 都必须安全返回、不抛。
   // 正确性由 dispatch-quartet.test.mjs 的边界用例逐条钉（跳过围栏内伪标题 /
   // 三种坏输入各报各的错 / CRLF 与 LF 同结果）。`QUARTET_FIELDS` 是数据，登记在下面。
-  outputFenceLines: '""',
+  outputFenceLines: '[""]',
   quartetGaps: '["", []]',
 
   // question-audit.mjs（2026-11-14 提问形态审计）：判定层全是纯函数，逐个实际调用。
   // 参数取最小可构造输入：空对象 / 空数组 / 空串 —— 都要安全返回，不抛。
-  questionsOfAsk: '[{}]', normalizeText: '""', judgeReadFirst: '[{}]',
+  questionsOfAsk: '[{}]', normalizeText: '[""]', judgeReadFirst: '[{}]',
   judgeSession: '[{}, { ask: { mode: "always", maxQuestions: 5, requireReadFirst: true } }]',
   summarize: '[[], {}]', docTokenOverlap: '["x", []]',
   nearDuplicateQuestions: '[[]]', scanSession: '[[]]', validateConfig: '[{}]',
   loadConfig: '["/nonexistent-ow-probe.json"]',
-  formatReport: '[{ summary: { sessions: 0, verdicts: {}, narrowVerdicts: {}, violCounts: {}, violations: 0 } }]',
   parseArgs: '[[]]',
   readWindowText: '["/nonexistent-ow-probe", 0]',
   windowReadPaths: '["/nonexistent-ow-probe", 0]',
@@ -1505,7 +1508,7 @@ const PROBE_ARGS = {
   defaultOutDir: '["/nonexistent-ow-probe"]',
   summarizeSources: '["/nonexistent-ow-probe"]',
   payloadDigest: '[[{"source": ".claude/agents/a.md", "sha256": "bb"}]]',
-  pluginManifest: '"a"', pluginManifestBytes: '"a"',
+  pluginManifest: '["a"]', pluginManifestBytes: '["a"]',
   planPayload: '[{"root": "/nonexistent-ow-probe"}]',
   checkPayload: '[{"root": "/nonexistent-ow-probe"}]',
   parseArgv: '[]',
@@ -1521,20 +1524,29 @@ const PROBE_ARGS = {
   //   · `listMarkdown` / `scopedMarkdown` 用不存在的根 → 空数组。
   // `normRel` / `validateChecks` / `DEFAULTS` / `CHECK_NAMES` 见参数表与数据登记。
   loadChecks: '["/nonexistent-ow-probe", { env: {} }]',
-  validateChecks: '[{}]', normRel: '"a/b"',
+  validateChecks: '[{}]', normRel: '["a/b"]',
   // `domainOf` 喂一个**未登记**的名字：这正是元检查要判的形态（必须返回 null
   // 而不是抛，也不是静默当成 universal —— 后者会让 DF-051 以「新加的一条规矩」复发）。
-  domainOf: '"this-name-is-not-a-check"',
+  domainOf: '["this-name-is-not-a-check"]',
   livingDocsGap: '["/nonexistent-ow-probe", { include: [], exclude: [] }, []]',
   listMarkdown: '["/nonexistent-ow-probe"]',
   scopedMarkdown: '["/nonexistent-ow-probe", { include: [], exclude: [] }]',
+  // check-claimed-numbers.mjs（2026-12-10，DF-109 的 claimedNumbers 检查）：
+  // 四个取数/扫描函数全是**纯读盘**，喂不存在的根 → null / 空 failures（正常分支）。
+  // `scanClaimedNumbers` 不只被探针调用 —— 本门的 `checkClaimedNumbers()` 本身
+  // 就是它的真实调用点，探针是第二重保险。
+  // `CLAIMS` 是冻结数组（数据，不是函数），checkArgs 调不动它，登记在 REGISTERED。
+  stopHookStats: '["/nonexistent-ow-probe"]',
+  findingsStats: '["/nonexistent-ow-probe"]',
+  countFiles: '["/nonexistent-ow-probe", { suffix: ".mjs" }]',
+  scanClaimedNumbers: '["/nonexistent-ow-probe"]',
 };
 
 /** 需要临时目录的导出，参数由探针注入 `_sandbox` */
 const SANDBOX_ARGS = {
   loadState: '[_sandbox]', saveState: '[_sandbox, {}]',
   probeJobs: '[_sandbox]', probeMtime: '[_sandbox]',
-  createLogger: '[_sandbox]', defaultStateDir: '{}', defaultNotifyDir: '{}',
+  createLogger: '[_sandbox]', defaultStateDir: '[{}]', defaultNotifyDir: '[{}]',
   readLogHealth: '[_sandbox]', logHealthPath: '["/nonexistent"]',
   // DF-028：`procWitnessPath` 是纯路径拼接；`readProcWitness` 读不存在的目录 → null。
   // `judgeProcess(null)` 走 unverified 分支，**不发任何探针**（DF-092 之后探针是
@@ -1612,10 +1624,91 @@ const SANDBOX_ARGS = {
  *  而且只在 `DF-031` 把 66 条静默跳过的探针打开之后才暴露 ——
  *  这个泄漏一直被「根本没验证」掩盖着。
  *
- *  宁可少覆盖几个，也不要用 A 的形状去调 B：那样得到的「通过」是假的。 */
+ *  宁可少覆盖几个，也不要用 A 的形状去调 B：那样得到的「通过」是假的。
+ *
+ *  ## 2026-12-09（DF-122）：扁平表的第二个、更大的坑
+ *
+ *  上面这一组是**同一张表命中不同签名**。修之前没人注意到的另一半是：
+ *  **同一个名字在 PROBE_ARGS 里可以出现多次**，对象字面量后来居上，于是所有模块
+ *  拿到的都是**最后一次**写的那份参数。`formatReport` 有 10 个模块各自实现、
+ *  签名完全不同（`measure-*-mjs` 收汇总对象、`analyze-hook-samples` 收两个参数、
+ *  `measure-gate-ceiling` 收三个），扁平表只可能命中其中一个的形状 ——
+ *  其余 9 个要么在旧语义下靠「多包一层数组」碰巧不炸（参数根本不对，检查是假的），
+ *  要么在新语义下真炸。
+ *
+ *  所以有 `PROBE_ARGS_BY_MODULE`：**按模块限定的探针**。键是 `模块名:导出名`
+ *  （模块名不带 `.mjs`），命中时优先于两张扁平表。扁平表只保留真正跨模块同签名
+ *  的条目；同名不同签名的，一律按模块登记在这里。
+ *
+ *  两个表的关系：查值是 `BY_MODULE[f:k] ?? PROBE_ARGS[k] ?? SANDBOX_ARGS[k]`。
+ *  模块限定项**就是实参列表**（数组）；扁平表里的值也是实参列表的字面量。 */
 const CROSS_MODULE_SKIP = Object.freeze([
   'runHook', 'decide', 'logPathFor', 'appendLog', 'readStdin', 'parseHookInput',
 ]);
+
+/** 按模块限定的探针参数（键 `模块:导出`，值是**实参列表**的字面量）。
+ *
+ *  只有「同名但签名不同」或「只能用模块自己的生产者造出合法输入」的导出才登记在这里。
+ *  每条都写清为什么扁平表不行 —— 不写理由的例外就是下一次漂移的种子。 */
+const PROBE_ARGS_BY_MODULE = {
+  // ── formatReport：10 个模块 10 种形状，是扁平表最典型的失效面 ──────────
+  // `compute-metrics`：{ metrics, dedupeKeys, minNForRate }（旧扁平表就是它，保留原样）
+  'compute-metrics:formatReport': '[{ metrics: [], dedupeKeys: { tokens: "m", calls: "t" }, minNForRate: 30 }]',
+  // `measure-ask-vs-tell` / `measure-execution-phase` / `measure-intervention-cost` /
+  // `measure-interventions`：都收 `run({ root })` 的返回值。**用模块自己的 run 造**，
+  // 不用手写对象 —— 手写对象每次改报告结构都要同步改这里，而且漏一个字段的表现是
+  // TypeError（会被抓），漏一个**分支**的表现是「没走到那行代码」（抓不到）。
+  // 根用不存在的路径：空语料是它们的正常分支（退出 0、输出「0 个会话」）。
+  'measure-ask-vs-tell:formatReport': '[m.run({ root: "/nonexistent-ow-probe" })]',
+  'measure-execution-phase:formatReport': '[m.run({ root: "/nonexistent-ow-probe" })]',
+  'measure-intervention-cost:formatReport': '[m.run({ root: "/nonexistent-ow-probe" })]',
+  'measure-interventions:formatReport': '[m.run({ root: "/nonexistent-ow-probe" })]',
+  // `observe-reality-check`：buildReport(root) 的返回值。
+  'observe-reality-check:formatReport': '[m.buildReport("/nonexistent-ow-probe")]',
+  // `measure-gate-ceiling`：formatReport(rep, align, equiv) —— **三个位置参数**。
+  // 旧扁平表那条 `[{}, {}]` 只给了两个参数，且第一个也不是 report。
+  'measure-gate-ceiling:formatReport': '(() => { const rep = m.measure("/nonexistent-ow-probe"); return [rep, m.alignWithBaseline(rep, { skip: true }), m.parserEquivalence([])]; })()',
+  // `question-audit`：需要 summary 对象（旧扁平表第 4 条是它）。
+  'question-audit:formatReport': '[{ summary: { sessions: 0, verdicts: {}, narrowVerdicts: {}, violCounts: {}, violations: 0 } }]',
+  // `claim-ledger`：{ summary: { total }, tasks, conflicts, extras }。
+  'claim-ledger:formatReport': '[{ summary: { total: 0 }, tasks: [], conflicts: [], extras: [] }]',
+  // `analyze-hook-samples`：formatReport(summary, { path, badLines }) —— **两个参数**。
+  // 旧扁平表那条 `[{}, {}]` 碰巧对，但它在 1096 行、会被 1480 行的另一条覆盖，
+  // 实际收到的从来不是它。
+  'analyze-hook-samples:formatReport': '[{}, { path: null }]',
+
+  // ── 只能用模块自己的生产者造输入的（扁平表没有、也不该有）───────────
+  // `measure-execution-phase.finalizeSession(acc, meta)`：acc 必须是
+  // `createAccumulator()` 的产物，手写对象缺 `humanMessages` / `writes` / `asks`
+  // 三个数组就会在 `[0]` 上炸。meta 是不存在的路径 → 不读盘。
+  'measure-execution-phase:finalizeSession': '[m.createAccumulator(), { path: "/nonexistent-ow-probe", bytes: 0, mtimeMs: 0 }]',
+  // `verify-claims.subagentFiles(session)`：读 `session.path` 并 `.slice()`。
+  // 与 `compose-agent-prompt.subagentFiles(sessionPath)` **同名不同签名**（那边收字符串），
+  // 扁平表无论写哪个都会把另一个打炸 —— 这正是 BY_MODULE 存在的理由。
+  'verify-claims:subagentFiles': '[{ path: "/nonexistent-ow-probe.jsonl" }]',
+  // `watch.canNotify(state, sessionId, nowMs, kind)`：state 要有 `budget.sentLog`
+  // 与 `budget.perSession`；`muteUntil: null` 走「没静音」分支。
+  'watch:canNotify': '[{ muteUntil: null, budget: { sentLog: [], perSession: {} } }, "sid", 0]',
+  // `watch.diffProbe` / `foldProbe(previous, current)`：current 要有 `projects` 数组。
+  'watch:diffProbe': '[{}, { projects: [] }]',
+  'watch:foldProbe': '[{}, { projects: [] }]',
+  // `scan-sessions.judgeState` 读 `calls.length` / `gapsMs.length`；
+  // `noveltyOf` / `heartbeatThreshold` 也吃 `calls` 数组（扁平表条目保留，
+  // 这里显式写一遍是为了让「它需要数组」这件事在模块附近可读）。
+  'scan-sessions:judgeState': '[{ sessionState: null, waitingFor: null, calls: [], gapsMs: [], now: 0 }]',
+};
+
+/** 允许抛的探针：键 = `模块:导出`，值 = **为什么这个抛是正常的**。
+ *
+ *  为什么要有这张表（而不是继续一律吞掉）：`DF-122` 之前这里只抓 ReferenceError，
+ *  其余异常全部静默 —— 于是「函数在任何输入下都炸」与「函数工作正常」在输出上同形。
+ *  现在的默认是**任何异常都算失败**；确实存在「抛才是正确行为」的导出时，才在这里
+ *  逐条登记，并且必须写清理由。键必须是模块限定的：裸名字会悄悄豁免所有同名导出，
+ *  那正是 `PROBE_ARGS` 扁平表踩过的坑。
+ *
+ *  **当前为空**：618 条探针在新语义下全部不抛（2026-12-09 实测）。 */
+const PROBE_THROW_ALLOW = Object.freeze({
+});
 
 /** `node --check` 只查语法，查不到「调用了一个不存在的函数」。
  *  曾把 wrapToWidth 的循环变量改了一半，语法全绿、结构门全绿，
@@ -1642,11 +1735,14 @@ function checkImportable() {
     'process.on("exit", () => { try { rmSync(_sandbox, { recursive: true, force: true }); } catch {} });',
     `const PROBE_ARGS = ${JSON.stringify(PROBE_ARGS)};`,
     `const SANDBOX_ARGS = ${JSON.stringify(SANDBOX_ARGS)};`,
+    `const PROBE_ARGS_BY_MODULE = ${JSON.stringify(PROBE_ARGS_BY_MODULE)};`,
+    `const PROBE_THROW_ALLOW = ${JSON.stringify(PROBE_THROW_ALLOW)};`,
     `const FILES = ${JSON.stringify(files)};`,
     `const DIR = ${JSON.stringify(base)};`,
     `const CROSS_MODULE_SKIP = ${JSON.stringify([...CROSS_MODULE_SKIP])};`,
     'const SKIP = new Set(CROSS_MODULE_SKIP);',
     'const failures = [];',
+    'const allowed = [];',
     '// 并行 import：串行时每个 import 只花几十毫秒，但整轮仍受进程启动主导；',
     '// 并行后 6 个模块合计 78ms，而不是 6 × 1.5s。',
     'const MODS = await Promise.all(FILES.map((f) =>',
@@ -1654,39 +1750,44 @@ function checkImportable() {
     'for (const [f, m, err] of MODS) {',
     '  if (!m) { failures.push([f, "import: " + err]); continue; }',
     '  let m2 = m;',
+    '  const mod = f.replace(/\\.mjs$/, "");',
     '  for (const [k, v] of Object.entries(m2)) {',
     '    if (typeof v !== "function") continue;',
     '    if (SKIP.has(k)) continue;',
-    '    const src = PROBE_ARGS[k] !== undefined ? PROBE_ARGS[k] : SANDBOX_ARGS[k];',
+    // 查值顺序：模块限定 → 扁平表 → 沙箱表。
+    '    const src = PROBE_ARGS_BY_MODULE[mod + ":" + k] !== undefined',
+    '      ? PROBE_ARGS_BY_MODULE[mod + ":" + k]',
+    '      : PROBE_ARGS[k] !== undefined ? PROBE_ARGS[k] : SANDBOX_ARGS[k];',
     '    if (src === undefined) continue;',
     '    let a;',
-    // 探针参数按 **JS 表达式**求值，而不是要求写成 JSON。
+    // 探针参数是**实参列表**的字面量：值求出来是什么，就以什么调用。
     //
-    // 2026-11-18 实测（`DF-031`）：这里原本是 `JSON.parse("[" + src + "]")`，
-    // 而 `PROBE_ARGS` 里大量条目的值是 JS 对象字面量（`{ env: {} }`、
-    // `[{ isTTY: false }]`、`[{ summary: {...} }]`）—— 它们不是合法 JSON，
-    // 于是 **458 条里 66 条被静默跳过**。被跳过的恰好是 `appendLog` / `runHook` /
-    // `decide` / `resetBlockCount` / `bumpBlockCount` / `reconcile` 这些
-    // **有副作用、最该被验**的导出：结构门对它们一个字都没验证，
-    // 却在别处声称「导出了但调用即炸会在这里暴露」。
+    // ## 语义换过一次（DF-122，2026-12-09）
     //
-    // 静默跳过在这里格外危险：它的表现和「这条探针通过了」完全一样。
+    // 旧版是 `eval("[" + src + "]")`：给每个值**多包一层数组**。于是
+    //   · `'[]'`（零参数）→ 收到一个空数组实参；
+    //   · `'[a, b]'`（两个实参）→ 收到 `[[a, b]]`，只有一个实参数组；
+    //   · `'"x"'`（一个字符串）→ 收到 `["x"]`，碰巧正确。
+    // 618 条探针里只有 103 条是标量形状，剩下 442 条的 arity 全是假的 ——
+    // 它们被调用时参数数量不对，却因为 JS 不检查 arity 而「通过」。
+    // 实测旧语义：618 条里 550 条通过、68 条**被静默吞掉**（见下）；而它们的
+    // 0 条失败是假的 —— 「用错的参数调用」和「用对的参数调用」在屏幕上同形。
     //
-    // 为什么是求值而不是把这 66 条改写成 JSON：
-    //   · 逐条改是**改数据**，下一个加探针的人还会写成 JS 字面量，同一个坑再踩一次；
-    //   · 求值是**改机制**，`{ env: {} }` 这种写法从此就是对的。
-    //   安全前提：探针在子进程里跑，且 `OVERWATCH_STATE_DIR` 已在本脚本开头指到临时目录
-    //   （见 `process.env.OVERWATCH_STATE_DIR = _sandbox`），两个 hook 都认它 ——
-    //   所以「真的调用一次 `runHook`」不会写进生产台账。
-    // 注意必须是**直接** eval（`eval(...)`）而不是间接的 `(0, eval)(...)`：
-    // 间接求值在 ESM 里跑在全局作用域，看不到本模块的 `_sandbox` / `_join`，
-    // 而 `SANDBOX_ARGS` 里正是用这两个变量拼路径。实测：写成 `(0, eval)` 时
-    // `ensureGateSecret` / `createLogger` 等 5 条会报 `_join is not defined` ——
-    // 报错比静默跳过好，但它们本来能过。
-    '    try { a = eval("[" + src + "]"); } catch (e) {',
-    '      failures.push([f, k + ": 探针参数求值失败（" + e.message + "）：" + src.slice(0, 80)]);',
+    // 新语义：值 = 实参列表本身，`v(...a)`。标量不是合法写法 —— 一个标量会被
+    // 当成单实参（向后兼容），但**会在输出里留下 trace**（`scalars` 列表），
+    // 因为「忘了写方括号」应该被看见，而不是靠运气工作。
+    //
+    // 为什么仍然用 eval：`PROBE_ARGS` 里有 JS 对象字面量（`{ env: {} }`）、
+    // 箭头函数（`(l) => l`）、`_sandbox` / `_join` 表达式 —— 它们不是 JSON。
+    // 2026-11-18（DF-031）之前这里用 `JSON.parse`，458 条里 66 条不是合法 JSON，
+    // 被**静默跳过**。求值必须是**直接** eval（`eval(...)`）：间接求值在 ESM 里
+    // 跑在全局作用域，看不到本模块的 `_sandbox` / `_join`（实测 5 条会因此报
+    // `_join is not defined`）。
+    '    try { a = eval(src); } catch (e) {',
+    '      failures.push([f, k + ": 探针参数求值失败（" + e.message + "）：" + String(src).slice(0, 80)]);',
     '      continue;',
     '    }',
+    '    if (!Array.isArray(a)) a = [a];',
     // 把每个对象实参上的 `env` 强制指进沙箱。
     //
     // 探针表里有 `{ env: {} }`、`{ env: { OVERWATCH_STOP_VERIFY_LOG: ... } }` 这类写法，
@@ -1702,30 +1803,57 @@ function checkImportable() {
     '      if (!("env" in arg)) continue;',
     '      arg.env = { ...(arg.env || {}), OVERWATCH_STATE_DIR: _sandbox };',
     '    }',
+    // 异常不再吞（DF-122 的第二半）。
+    //
+    // 旧版 `catch` 只认 ReferenceError，其余一律放过；异步 rejection 直接
+    // `await r.catch(() => {})` —— **连 catch 块都进不去**。
+    // 于是 68 条「调用即炸」的探针在屏幕上与 550 条真正通过的完全同形。
+    // 这不是「探针没覆盖」，是**覆盖了但结论被扔掉**。
+    //
+    // 新规则：
+    //   · 同步抛 → 记入 failures（错误类型 + 消息）；
+    //   · 异步 rejection → 同样记入（用 try/catch 包 await，不走 .catch 丢弃）；
+    //   · 唯一豁免 = `PROBE_THROW_ALLOW` 里逐条登记、写明理由的 `模块:导出`。
+    //     豁免也要**打印出来**（见 `allowed`），否则它只是另一种静默。
     '    try {',
     '      const r = v(...a);',
-    '      if (r && typeof r.then === "function") await r.catch(() => {});',
+    '      if (r && typeof r.then === "function") await r;',
     '    } catch (e) {',
-    '      if (e instanceof ReferenceError) { failures.push([f, k + ": " + e.message]); break; }',
+    '      const tag = mod + ":" + k;',
+    '      if (PROBE_THROW_ALLOW[tag] !== undefined) { allowed.push(tag + " → " + String(e && e.message).slice(0, 60)); continue; }',
+    '      const name = e && e.constructor ? e.constructor.name : typeof e;',
+    '      failures.push([f, k + ": " + name + ": " + String((e && e.message) || e).slice(0, 140)]);',
     '    }',
     '  }',
     '}',
-    'if (failures.length) { console.error(JSON.stringify(failures)); process.exit(1); }',
+    'if (allowed.length) console.error(JSON.stringify({ allowed }));',
+    'if (failures.length) { console.error(JSON.stringify({ failures, allowed })); process.exit(1); }',
   ].join('\n');
 
   const r = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
     encoding: 'utf8',
     timeout: 45000,
   });
+  // 豁免过的探针必须**在输出里可见**。它们不进 failures（那是允许的抛），
+  // 但也不许消失 —— 「这条检查被豁免了」与「这条检查通过了」不能同形（DF-047 的老病）。
+  let allowedSeen = [];
+  try {
+    const last = JSON.parse(String(r.stderr || '').trim().split('\n').pop());
+    if (last && Array.isArray(last.allowed)) allowedSeen = last.allowed;
+  } catch { /* 不是 JSON：失败路径会在下面单独报 */ }
+  if (allowedSeen.length) {
+    warn(SCRIPTS_REL + '/', `${allowedSeen.length} 条探针的异常被 PROBE_THROW_ALLOW 豁免：${allowedSeen.join('; ')}`);
+  }
   if (r.status !== 0) {
     let detail = '';
     try {
-      const list = JSON.parse(String(r.stderr || '').trim().split('\n').pop());
+      const parsed = JSON.parse(String(r.stderr || '').trim().split('\n').pop());
+      const list = Array.isArray(parsed) ? parsed : parsed.failures;
       detail = list.map(([f, msg]) => `${f} → ${msg}`).join('; ');
     } catch {
       detail = (String(r.stderr || '').trim().split('\n').find((l) => l.trim()) || '未知错误');
     }
-    fail(SCRIPTS_REL + '/', `import 或调用导出函数时失败：${detail.slice(0, 220)}`);
+    fail(SCRIPTS_REL + '/', `import 或调用导出函数时失败：${detail.slice(0, 400)}`);
   }
 }
 
@@ -2068,6 +2196,12 @@ function checkUnregisteredExports() {
     //   · `domainOf` 是纯函数，已进 PROBE_ARGS 实际调用（喂一个未登记的名字，
     //     必须返回 null 而不是抛 —— 那正是元检查要判的形态）。
     'CHECK_DOMAINS', 'domainOf',
+    // check-claimed-numbers.mjs（2026-12-10，DF-109）：四个纯读盘函数已进 PROBE_ARGS
+    // 实际调用（喂不存在的根 → null / 空 failures）；`scanClaimedNumbers` 在本门
+    // `checkClaimedNumbers()` 里有真实调用点，探针是第二重保险。
+    // `CLAIMS` 是冻结声明清单（数据，不是函数）。正确性由 gate-claimed.test.mjs
+    // 的 10 条用例守（含端到端把 README 数字改错必须红）。
+    'CLAIMS', 'stopHookStats', 'findingsStats', 'countFiles', 'scanClaimedNumbers',
   ]);
   // measure-execution-phase.mjs 的纯函数：全部已进 PROBE_ARGS 实际调用，
   // 这里显式登记，免得被上面的「未登记导出」提示刷屏。
@@ -2668,20 +2802,90 @@ function checkLedger() {
   // 修法：**先用宽正则把所有 `[xxx]` 抓出来，再判它在不在枚举里**。
   // 顺序反过来的话，「非法状态」会先被窄正则筛掉，于是「非法」变成「不存在」——
   // 这正是修前的行为。
+  //
+  // ## 2026-12-09（DF-122）：两条硬判据，按「新债严、旧债宽」分界
+  //
+  // 上面那个洞还有两个入口，都是**格式不合规的标题被静默跳过**：
+  //   · `### DF-021 的残留风险 [open] …`（编号后面还有字）—— `^(DF-\d{3}) \[` 匹配不到，
+  //     整个条目从解析里消失；
+  //   · `### DF-069 修了：…` / `### DF-068 修了：…` / `### DF-070 只修了一半：…` ——
+  //     完全没有 `[状态]` 段。
+  // 实测（HEAD 2026-12-09）：台账 126 个 `^### DF-` 标题里 5 个是这种形状，而
+  // 状态枚举、open 计数、README 的「N 条 finding」全都看不见它们 —— 其中
+  // DF-021 [open] 是一条真实的未收口债务。
+  //
+  // 判据一（标题格式）：**`### DF-` 后面必须是 `三位数字 [枚举状态]`，否则红。**
+  //
+  //   为什么是硬红而不是遗留警告：标题是台账的**主键**。主键格式不统一时，所有
+  //   基于标题的统计（open 计数、README 对账、本函数自己的枚举校验）都只有两种
+  //   选择：静默少数几条，或者干脆放弃。本仓已经为「静默少数」付过一次代价
+  //   （见上面 2026-11-21 那段），再来一次就是同一个洞换一个入口。
+  //   代价是 5 条要改（integration 台账工作流负责），其中 DF-021 那条的修复记录
+  //   在正文里已经存在（`### DF-021 [open] 残留风险…`），只是标题没跟上 ——
+  //   改标题不是改写历史，是让历史可被统计。
+  //
+  //   为什么不是「宽容解析」：把 `DF-021 的残留风险 [open]` 也解析出来看似更省事，
+  //   但那样**格式仍然是两套**，下一个人再写一种形状时又要加一条宽容规则。
+  //   判据的形状决定数据的形状：标题只有一种写法，统计就只有一种口径。
+  //
+  //   边界：只认 `^### DF-`（三级标题 + 编号）。正文里提到的 `DF-031`、四级标题
+  //   `#### DF-020 的修复…`（那是一个条目的**子节**，不是新条目）都不在判据里。
+  //   实测四级标题有 1 条（DF-020），它不该被当成「格式错误」—— 层级本身就是它
+  //   不是条目的声明。
+  //
+  // 判据二（开放条目的状态行）：**枚举为 open / triaged / scheduled /
+  //   partially fixed 的条目，正文必须有 `**状态**：xxx` 行，否则红。**
+  //
+  //   为什么只卡开放类、不卡全部：已收口条目（fixed / wontfix）的状态在标题里
+  //   已经是终态，正文再写一遍是冗余 —— 实测 122 条严格条目里 95 条没有状态行，
+  //   其中 95 条全部是已收口的（2026-12-10 复算：closed 102 条里 7 条有正文状态行）。
+  //   若一律要求，就要机械地给 ~95 条补一行零信息量的
+  //   「状态：fixed」，那是**用格式噪声换绿灯**，不是提高可判性。
+  //   开放类不同：它们是「还有多少债」的**当前状态**，`partially fixed` 与 `open`
+  //   在标题与正文各写一遍才构成交叉验证（标题写 open、正文写 fixed 的矛盾
+  //   正是下面第一段代码要抓的形态，而没有正文行时那个矛盾根本无从产生）。
+  //   实测（2026-12-10，台账整理后）：开放类 20 条全部有状态行 —— 这条判据当下零红，
+  //   但它把「以后新登记的开放条目必须写状态」变成可执行的。
+  //
+  //   为什么不是「要求全部条目都有状态行」：见上，95 条噪声。为什么不是
+  //   「只提示不阻塞」：状态行是开放条目的**唯一正文级判据**，提示会被淹没。
+  //   一句话：**新债（开放条目）严，旧债（已收口条目）宽** —— 与
+  //   `checkClaimedNumbers` 的「数据源不在盘上 ≠ 数字错」是同一个思路：
+  //   把「不知道」与「没有」分开，把「历史形态」与「新的写入」分开。
   const ENUM = new Set(['open', 'triaged', 'scheduled', 'fixed', 'wontfix', 'partially fixed']);
+  const OPEN_CLASS = new Set(['open', 'triaged', 'scheduled', 'partially fixed']);
 
   const df = join(ROOT, 'tasks', 'dev-findings.md');
   if (existsSync(df)) {
     let text;
     try { text = readFileSync(df, 'utf8'); } catch { text = ''; }
-    // 标题里的状态必须与正文 `**状态**：xxx` 一致。
-    // 2026-10-31 实测：DF-020 标题写 [open]、正文写 fixed，两个地方对不上，
-    // 而台账是「还有多少债」的唯一来源。不一致的台账比没有台账更坏。
+
+    // 判据一：每一个 `^### DF-` 标题都必须符合 `DF-三位数字 [枚举状态]`。
+    // 逐个标题单独看，**不能**只在解析出 head 的块里判 —— 那正是原来的洞。
+    for (const m of text.matchAll(/^### DF-[^\n]*/gm)) {
+      const title = m[0].slice('### '.length);
+      if (!/^DF-\d{3} \[[^\]]+\]/.test(title)) {
+        const line = text.slice(0, m.index).split('\n').length;
+        fail('tasks/dev-findings.md',
+          `第 ${line} 行的标题不合格式：${JSON.stringify(title.slice(0, 60))} —— `
+          + '`### DF-` 标题必须是 `DF-三位数字 [状态]`。格式不合的标题会被所有统计静默跳过'
+          + '（枚举校验 / open 计数 / README 对账都看不见它）；改标题，不要加宽容解析。');
+      }
+    }
+
     for (const b of text.split(/^### /m).slice(1)) {
       const head = b.match(/^(DF-\d{3}) \[([^\]]+)\]/);
       if (!head) continue;
       const body = b.match(/\*\*状态\*\*[：:]\s*([a-z ]+)/);
-      if (!body) continue;
+      // 判据二：开放类条目必须有 `**状态**：` 行（已收口条目豁免，理由见函数头）。
+      if (!body) {
+        if (OPEN_CLASS.has(head[2])) {
+          fail('tasks/dev-findings.md',
+            `${head[1]} 标题是 [${head[2]}]（开放类），正文没有 \`**状态**：\` 行 —— `
+            + '开放条目的状态必须正文可查，否则「还有多少债」只有一个标题说了算');
+        }
+        continue;
+      }
       if (body[1].trim() !== head[2]) {
         fail('tasks/dev-findings.md', `${head[1]} 标题写 [${head[2]}]，正文写 ${body[1].trim()} —— 状态不一致`);
       }
@@ -3534,6 +3738,60 @@ function checkCapabilities() {
   }
 }
 
+// ── 检查 15.5：论据数字必须与产生它的计算一致（DF-109 最小版）────────────
+
+/** README / 台账里那些当**论据**用的数字，从来没有机制核过。
+ *
+ *  `checkTestCount` 与 `checkDispatchCoverage` 各自对一种数字做了对账，证明这件事
+ *  可行；剩下的（stop-hook 判定记录、finding 计数、测试文件数、生产脚本数、
+ *  角色定义数）靠人眼。DF-109 记了同一形态重复四次，每一次都是事后发现。
+ *
+ *  判据的本体在 `check-claimed-numbers.mjs`：声明（`CLAIMS`）→ 取数（`stopHookStats`
+ *  等）→ 比对（`scanClaimedNumbers`）。这里只负责把结果翻译成「红 / 未跑 / 提示」。
+ *
+ *  ## 三种结果，三种处置（这是本函数最要紧的部分）
+ *
+ *    · `failures` —— 数字对不上，**红**。这是这道检查存在的理由。
+ *    · `unavailable` —— **数据源不在盘上**（`tasks/runs/stop-hook/` 被 gitignore，
+ *      干净 clone 里没有）→ `notRun`，打印「本轮判不了」，**不计入通过**。
+ *      不当红：CI 的干净 clone 永远没有运行台账，红会让这道门变成必须关掉的东西；
+ *      也不当通过：那是本仓最反对的「静默跳过看起来和通过一样」。
+ *    · `misses` —— 声明在文件里匹配不到（措辞改了）→ `warn`。
+ *      不当红：改一句话的措辞不该让门红；但必须可见 —— 否则判据会**悄悄失去输入**，
+ *      而屏幕上是绿的。`gate-claimed.test.mjs` 里有一条测试把本仓的 misses 钉成 0。
+ *
+ *  ## 为什么本仓当下会有红
+ *
+ *  台账工作流正在重写 `tasks/dev-findings.md`（新增条目），README 的 finding 计数
+ *  会随之漂移；本函数上线时如实报出来，**由 integration 做一次对账**。
+ *  这不是缺陷，是这道检查的第一次工作证明 —— 「它真的会红」。
+ */
+function checkClaimedNumbers() {
+  const file = join(SCRIPTS_DIR, 'check-claimed-numbers.mjs');
+  if (!existsSync(file)) {
+    fail(SCRIPTS_REL + '/check-claimed-numbers.mjs', '不存在 —— 论据数字的对账没有实现');
+    return;
+  }
+  let r;
+  try {
+    r = scanClaimedNumbers(ROOT);
+  } catch (e) {
+    fail(SCRIPTS_REL + '/check-claimed-numbers.mjs', `对账过程抛了：${(e && e.message) || e}`);
+    return;
+  }
+  for (const f of r.failures) {
+    fail(f.file, `第 ${f.line} 行声称 ${f.field} = ${f.claimed}，实际 ${f.actual}`
+      + `（声明 ${f.id}）—— 论据数字必须由命令复算得出，改数字或改命令，不要让它漂着`);
+  }
+  if (r.unavailable.length) {
+    const why = [...new Set(r.unavailable.map((u) => u.why))].join('；');
+    notRun('claimedNumbers', `${r.unavailable.length} 条数字声明判不了：${why}`);
+  }
+  for (const m of r.misses) {
+    warn('README.md', `论据数字声明 ${m.id} 在文件里匹配不到：${m.why} —— 判据失去了输入`);
+  }
+}
+
 // ── 检查 16：活文档清单必须与磁盘一致（可开可关）────────────────────────
 
 /** 手写清单的失效方式是结构性的：**新增一份活文档，它不在名单里，而门照样绿**。
@@ -3709,6 +3967,7 @@ const CHECKS = [
   ['docConstants', checkDocConstants],
   ['researchIndex', checkResearchIndex],
   ['capabilities', checkCapabilities],
+  ['claimedNumbers', checkClaimedNumbers],
   ['livingDocsCoverage', checkLivingDocsCoverage],
 ];
 

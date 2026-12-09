@@ -68,10 +68,14 @@ function makeProject() {
   //
   // 这条陷阱的形状值得记住：**夹具的失败看起来像被测代码的失败**。
   // 所以下面用「列出来 + 断言每个都存在」而不是静默跳过。
+  //
+  // 2026-12-10 再踩同一条坑：`check-structure.mjs` 新 import 了
+  // `check-claimed-numbers.mjs`（DF-109 的 claimedNumbers 检查），夹具没跟着拷，
+  // 两条用例红在「配置与默认不同」的表面症状上 —— 同型第二次。
   const NEEDED = [
     'check-structure.mjs', 'check-config.mjs', 'roles.mjs',
     'published-paths.mjs', 'link-check.mjs', 'regression-count.mjs',
-    'dispatch-quartet.mjs',
+    'dispatch-quartet.mjs', 'check-claimed-numbers.mjs',
   ];
   for (const f of NEEDED) {
     const src = join(REPO, 'scripts', f);
@@ -405,10 +409,12 @@ function makeAlienProject() {
   const d = mkdtempSync(join(tmpdir(), 'ow-alien-'));
   mkdirSync(join(d, 'scripts'), { recursive: true });
   writeFileSync(join(d, 'README.md'), '# 一个跟 UntilDone 无关的小项目\n\n做一件事。\n');
+  // 与 `makeProject()` 同一份教训（2026-12-10）：这里也是硬抄的 import 图，
+  // `check-structure.mjs` 新 import `check-claimed-numbers.mjs` 时两处必须同改。
   const NEEDED = [
     'check-structure.mjs', 'check-config.mjs', 'roles.mjs',
     'published-paths.mjs', 'link-check.mjs', 'regression-count.mjs',
-    'dispatch-quartet.mjs',
+    'dispatch-quartet.mjs', 'check-claimed-numbers.mjs',
   ];
   for (const f of NEEDED) cpSync(join(REPO, 'scripts', f), join(d, 'scripts', f));
   // git init：`gitPublishableRootFiles()` 用 git 判「会不会发出去」。

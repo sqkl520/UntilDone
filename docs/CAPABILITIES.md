@@ -40,7 +40,7 @@
 | 后台守护进程的健康度 | `node scripts/watch.mjs --health` | 各轮询层「多久没扫过」，判断是活着还是在空转 |
 | 起常驻守护进程 | `node scripts/watch.mjs` | **同一个状态目录只允许一个实例**：已有活着的守护进程时拒绝启动并 **exit 4**（不是 0 —— 退出码 0 会让开机自启和 `install` 把「什么都没启动」当成功）。判据是判活端点应答，**判不了时放行**（宁可多跑一个，也不让监控整个停掉） |
 | 通知的可追溯率（生产指标） | `node scripts/watch.mjs --trace` | 每条通知能不能追到一次真实事件 |
-| 开机自启 + 桌面通知（Windows） | `node scripts/install-watcher.mjs status` | 已安装 / 未安装（`install` / `uninstall` 同理） |
+| 开机自启 + 桌面通知（Windows） | `node scripts/install-watcher.mjs status` | 三档退出码：`0` = 装好了且在跑；`1` = 启动器/快捷方式缺失（安装状态坏了）；`2` = 装好了但 `--health` 说不健康（存活状态坏了）。两个 `1`/`2` 处置不同：一个要重装，一个要重启守护进程（`install` / `uninstall` 的退出码语义不变） |
 | 结构硬门（改动后必跑） | `node scripts/check-structure.mjs` | 0 违规才绿；含测试数对账、文档路径、能力清单 |
 | 产出对账：子 agent 说产出的东西，磁盘上在不在 | `node scripts/claim-ledger.mjs verify --run <run-id>` | `COMPLETE` / `PARTIAL` / `MISSING` / `CONFLICT` 等逐任务结论 |
 | 从 transcript 抽子 agent 的写入痕迹（不需要它配合） | `node scripts/claim-ledger.mjs observe --run <run-id> --session <会话目录>` | 每条写文件的调用（`Write`/`Edit` + 路径可确定解析的 Bash 写入），含失败的调用，并打印「判不出」的逐类计数 |
@@ -51,7 +51,7 @@
 | 收活时确认子 agent 收到的是不是台账里那一份 | `node scripts/compose-agent-prompt.mjs verify --run <run-id> --session <会话目录>` | 逐任务 `match: true/false/null`；`null` 是「看不到」，不是「通过」 |
 | **收活时给「这份交付能不能发」一个唯一裁决**（验收 × 红队 × 强证据） | `node scripts/delivery-verdict.mjs --acceptor tasks/runs/<run-id>/acceptor.md --redteam tasks/runs/<run-id>/redteam.md --key-paths tasks/runs/<run-id>/keypaths.json` | 退出码就是裁决：`0 PASS / 1 FAILED / 2 BLOCKED / 3 用法错误`。**「验收 PASS 但红队 BLOCK」判 `BLOCKED`** —— 两者都成立，不是矛盾。报告文件读不到时 exit 3，**不回落成「没有阻断项」** |
 | 全量回归测试 | `node --test scripts/` | 退出码 0；条数以命令输出为准（**pass/fail 现场看，文档不代它断言**） |
-| 文档相对链接不悬空 | `node scripts/check-links.mjs` | 断链数，非 0 即失败。范围是 `git ls-files '*.md'`（实测 170 份，含根级与 `templates/`），判据在 `scripts/link-check.mjs`：文件在不在、锚点在不在、目标会不会被 gitignore 掉 |
+| 文档相对链接不悬空 | `node scripts/check-links.mjs` | 断链数，非 0 即失败。范围是 `git ls-files '*.md'`（实测 174 份，含根级与 `templates/`），判据在 `scripts/link-check.mjs`：文件在不在、锚点在不在、目标会不会被 gitignore 掉 |
 | 生成仓库社交预览图（1280×640） | `node scripts/make-social-preview.mjs --out docs/assets/social-preview.png` | 一张 PNG；GitHub 的 social preview 没有 API，要人工上传 |
 | 清单机制在真实使用中覆盖多少 | `node scripts/measure-checklist-coverage.mjs --days 7` | 派发率 / 清单率两个口径（含沙箱、不含沙箱）。**数字低不是缺陷，是「加闸值不值得」的依据** |
 | 把 Stop 闸改成 block 会拦多少个真实会话 | `node scripts/replay-stop-gate.mjs --days 30` | 三档：全部 / 非沙箱 / **★ 会真的跑闸（真实项目 + 主会话）**。**只看 ★ 那一行** —— 子 agent transcript 不产生 Stop 事件，混进去会把拦截率虚高数倍 |
@@ -147,16 +147,19 @@ hook 进程的环境变量继承自**宿主进程**，不是你的终端。桌�
 
 `N > 0` 时：第一次写文件之前，transcript 里必须已经有 ≥N 个**去重后**的问题
 （`AskUserQuestion` + `ExitPlanMode`，判据实现是 `pre-write-gate.mjs` 的 `isAskToolName()`）。
-**注意三处判据并不统一，如实列出**：
+**三处判据实现不同、行为一致，如实列出**：
 
 | 模块 | 认哪些 | 与闸门是否一致 |
 |---|---|---|
 | `pre-write-gate.mjs`（本条判据） | `AskUserQuestion` + `ExitPlanMode`（大小写敏感） | — |
 | `measure-ask-vs-tell.mjs` | 同两个名字，但先小写化再比较 | 行为等价（宿主给的工具名大小写固定） |
-| `question-audit.mjs` | 主分支**硬编码只认 `AskUserQuestion`** | **不一致**：只有 `ExitPlanMode` 的会话，闸门数 1、审计数 0 |
+| `question-audit.mjs` | 同两个名字，走 `pre-write-gate.mjs` 导出的 `isAskToolName()` | 一致：只有 `ExitPlanMode` 的会话，闸门数 1、审计数 1（2026-12-08 实测 `scanSession()` 返回 `askCalls=1`、`distinctQuestions=1`） |
 
-此前这里写「三处一处口径」——**那句话是假的**，`measure-ask-vs-tell.mjs` 根本没 import
-`isAskToolName`，`question-audit.mjs` 的主分支也不走它。2026-11-20 独立验收判 FAIL 时指出。
+此前这里写「三处一处口径」——按**实现**说那句话不成立（`measure-ask-vs-tell.mjs` 没 import
+`isAskToolName`）；按**行为**说三处一致。2026-11-20 验收判 FAIL 后，`question-audit.mjs` 的主分支
+已改走 `isAskToolName()`（同一提交 `53d007f` 加的 `ExitPlanMode` 分支）。若再看到
+「主分支硬编码只认 `AskUserQuestion`、只有 `ExitPlanMode` 的会话审计数 0」这类说法，
+那是 `53d007f` 之前的旧状态，不要采信。
 只判**第一次写** —— 写过就不再判，写到一半才拦会打断正在进行的活。
 「写过」的定义是**真写成过**：该调用的 `tool_result` 存在且不是错误。
 被闸门拒掉的那次写不算（否则「拒 → 重试」会把判据自己解除）。

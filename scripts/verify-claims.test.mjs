@@ -2383,3 +2383,99 @@ test('DF-058：`content` **缺失**的 tool_result 不算「静默」—— 那�
     assert.equal(c.silent, true, `有 content 但内容为空必须算静默：${JSON.stringify(out)}`);
   }
 });
+
+// ── 12. DF-055：截断窗口的两种处置口径（2026-12-08）─────────────────────
+//
+// 默认口径 `'unknown'`：没找到证据 + 窗口被截断 → UNKNOWN（不拦）。这是 CLI 的纪律。
+// Stop hook 口径 `'no-evidence'`：**档位不变**（该拦照拦），措辞从「整个文件范围内
+// 没有」换成「本次只回溯了尾部 X MB（上限 Y MB），更早部分未读；窗口内没有」。
+// 两种口径必须分开测，否则把其中一种改坏时另一种会替它"说好话"。
+
+test("DF-055 默认口径不变：truncated=true 仍判 UNKNOWN，reason 不提窗口 MB 数", () => {
+  const ev = findEvidence([], claim('test-count', '336/336 测试通过'));
+  const v = classifyEvidence({ claim: claim('test-count', '336/336 测试通过'), evidence: ev, truncated: true });
+  assert.equal(v.status, 'UNKNOWN', 'CLI 口径：没读到不等于不存在');
+  assert.equal(v.windowLimited, undefined, '默认口径不许带 windowLimited 标记');
+  assert.ok(!v.reason.includes('MB'), v.reason);
+});
+
+test("DF-055 'no-evidence' 口径：档位仍是 NO_EVIDENCE，措辞带窗口大小与上限", () => {
+  const ev = findEvidence([], claim('test-count', '336/336 测试通过'));
+  const v = classifyEvidence({
+    claim: claim('test-count', '336/336 测试通过'), evidence: ev,
+    truncated: true, truncatedPolicy: 'no-evidence',
+    windowBytes: 8 * 1024 * 1024, capBytes: 8 * 1024 * 1024,
+  });
+  assert.equal(v.status, 'NO_EVIDENCE', '拦截档位不许因截断而降级 —— DF-108 反驳过的正是那种修法');
+  assert.equal(v.windowLimited, true);
+  assert.ok(!v.reason.includes('整个文件范围内'), v.reason);
+  assert.ok(v.reason.includes('本次只回溯了尾部 8 MB（上限 8 MB），更早部分未读'), v.reason);
+  assert.ok(v.reason.includes('窗口内没有任何「测试运行」调用'), v.reason);
+});
+
+test("DF-055 'no-evidence' 口径未截断时：与默认口径逐字相同", () => {
+  const ev = findEvidence([], claim('test-count', '336/336 测试通过'));
+  const base = classifyEvidence({ claim: claim('test-count', '336/336 测试通过'), evidence: ev, truncated: false });
+  const pol = classifyEvidence({
+    claim: claim('test-count', '336/336 测试通过'), evidence: ev,
+    truncated: false, truncatedPolicy: 'no-evidence', windowBytes: 4096, capBytes: 8 * 1024 * 1024,
+  });
+  assert.deepEqual(pol, base, '未截断时两种口径必须完全一致 —— 修措辞不许碰到普通会话');
+  assert.ok(base.reason.includes('整个文件范围内'), '未截断时「整个文件范围」仍然是真话');
+});
+
+test("DF-055 'no-evidence' 口径：窗口字节数未知时不编 MB 数", () => {
+  const ev = findEvidence([], claim('test-count', '336/336 测试通过'));
+  const v = classifyEvidence({
+    claim: claim('test-count', '336/336 测试通过'), evidence: ev,
+    truncated: true, truncatedPolicy: 'no-evidence',
+  });
+  assert.equal(v.status, 'NO_EVIDENCE');
+  assert.ok(v.reason.includes('本次只回溯了尾部一段，更早部分未读'), v.reason);
+  assert.ok(!/\d+(?:\.\d+)? MB/.test(v.reason), `没有窗口字节数就不许出现 MB 数字：${v.reason}`);
+});
+
+test("DF-055 'no-evidence' 口径覆盖 file-count / artifact-hash 两个早返回分支", () => {
+  const fc = claim('file-count', '26 个文件已同步');
+  const fcEv = findEvidence([], fc);
+  const v1 = classifyEvidence({
+    claim: fc, evidence: fcEv, truncated: true, truncatedPolicy: 'no-evidence',
+    windowBytes: 8 * 1024 * 1024, capBytes: 8 * 1024 * 1024,
+  });
+  assert.equal(v1.status, 'NO_EVIDENCE', v1.reason);
+  assert.ok(!v1.reason.includes('整个文件范围内'), v1.reason);
+
+  const ah = claim('artifact-hash', 'sha256 3f9a1bc4d5e6f7089a1b2c3d4e5f60718293a4b5');
+  const ahEv = findEvidence([], ah);
+  const v2 = classifyEvidence({
+    claim: ah, evidence: ahEv, truncated: true, truncatedPolicy: 'no-evidence',
+    windowBytes: 8 * 1024 * 1024, capBytes: 8 * 1024 * 1024,
+  });
+  assert.equal(v2.status, 'NO_EVIDENCE', v2.reason);
+  assert.ok(!v2.reason.includes('整个文件的工具输出里'), v2.reason);
+  assert.ok(v2.reason.includes('窗口内'), v2.reason);
+});
+
+test("DF-055 'no-evidence' 口径：vague-completion 纯对话截断仍 UNCHECKABLE（不拦）", () => {
+  const c = claim('vague-completion', '修好了');
+  const ev = findEvidence([], c);
+  const v = classifyEvidence({
+    claim: c, evidence: ev, truncated: true, truncatedPolicy: 'no-evidence', records: [],
+  });
+  assert.equal(v.status, 'UNCHECKABLE', '纯对话的出口不受这次修法影响');
+  assert.ok(!v.reason.includes('整个会话'), v.reason);
+});
+
+// 本地常量：与 stop-verify-hook 的 BLOCKING_STATUS 同值。这里不 import 它，
+// 避免这条测试因为一个无关的导出改名而红 —— 它守的是「UNKNOWN 不拦」这条语义。
+const BLOCKING_STATUS_IN_CLASSIFY = ['NO_EVIDENCE', 'STALE_ONLY', 'FAILED_ONLY'];
+
+test("DF-055 负向：'no-evidence' 口径若退回默认分支，档位会变 UNKNOWN —— 本仓拒绝那种修法", () => {
+  const ev = findEvidence([], claim('test-count', '336/336 测试通过'));
+  const passedThrough = classifyEvidence({
+    claim: claim('test-count', '336/336 测试通过'), evidence: ev, truncated: true,
+  });
+  assert.equal(passedThrough.status, 'UNKNOWN');
+  assert.ok(!BLOCKING_STATUS_IN_CLASSIFY.includes(passedThrough.status),
+    '这就是 DF-108 实测反驳的形态：UNKNOWN 不进拦截 —— 所以 Stop hook 不许用默认口径');
+});

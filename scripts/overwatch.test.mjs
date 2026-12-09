@@ -21,7 +21,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, existsSync } from 'node:fs';
-import { join, dirname, resolve } from 'node:path';
+import { join, dirname, resolve, sep } from 'node:path';
 import { tmpdir, homedir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -41,24 +41,44 @@ const launcherInstalled = () => existsSync(join(HERE, 'install', 'start-watch.vb
  *  **必须给 timeout**：`spawnSync` 不带 timeout 时，子进程一旦挂住就返回
  *  `status: null` 且 `stdout` 为空 —— 测试只会看到「首行不是 doctor 的头」，
  *  而真正的原因（挂住了）被完全吞掉。CI 上实测就是这样：doctor 报 48ms、
- *  stdout 空，看起来像「提前退出」，实际是同步调用没能拿到任何东西。 */
+ *  stdout 空，看起来像「提前退出」，实际是同步调用没能拿到任何东西。
+ *
+ *  ## 每次调用都注入一个空的 `CLAUDE_CONFIG_DIR`（DF-026 的 sources 假 flake）
+ *
+ *  `doctor` 的 `sources` 那一项读宿主的 `<claude>/jobs` 与 `<claude>/sessions`
+ *  （`overwatch.mjs` 的 `checkSources`：`env.CLAUDE_CONFIG_DIR || ~/.claude`）。
+ *  不注入时测试读的是**真实的 `~/.claude`** —— 而宿主的 sessions 目录在两次
+ *  doctor 之间会增长（2026-12-08 实测：同一夹具两次调用，中间只往真实
+ *  `~/.claude/sessions/` 建一个 `.json`，`sessions 21` 就变 `22`），于是
+ *  「两次渲染必须一致」的断言会在与代码无关的时刻红。这不是并发负载，
+ *  是测试依赖了**每天都在变**的本机状态。
+ *
+ *  修法是给这里注入一个每次调用现建的空目录。**不是**把 `sources` 加进
+ *  `VOLATILE` —— 那等于承认这一项不可测，把判据阉割掉换绿。调用方显式给了
+ *  `CLAUDE_CONFIG_DIR` 时以调用方为准（`...env` 在后）。 */
 function run(args, { env = {}, cwd = resolve(HERE, '..'), timeout = 30000 } = {}) {
   const started = Date.now();
-  const r = spawnSync(process.execPath, [ENTRY, ...args], {
-    cwd,
-    encoding: 'utf8',
-    timeout,
-    env: { ...process.env, ...env },
-  });
-  const out = String(r.stdout || '');
-  const err = String(r.stderr || '');
-  // 挂住时 `signal` 是 'SIGTERM'、`status` 是 null。把它变成可读的失败，
-  // 而不是让下游断言去猜「为什么首行是空的」。
-  if (r.error || r.signal) {
-    throw new Error(`入口超时或被信号终止（signal=${r.signal} error=${r.error && r.error.message}）`
-      + ` args=${JSON.stringify(args)} outLen=${out.length} err=${err.slice(0, 400)}`);
+  // 与 `withTmp` 同一个约定：宿主路径从注入的临时目录来，不碰真实 ~/.claude。
+  const claudeSandbox = mkdtempSync(join(tmpdir(), 'ow-claude-'));
+  try {
+    const r = spawnSync(process.execPath, [ENTRY, ...args], {
+      cwd,
+      encoding: 'utf8',
+      timeout,
+      env: { ...process.env, CLAUDE_CONFIG_DIR: claudeSandbox, ...env },
+    });
+    const out = String(r.stdout || '');
+    const err = String(r.stderr || '');
+    // 挂住时 `signal` 是 'SIGTERM'、`status` 是 null。把它变成可读的失败，
+    // 而不是让下游断言去猜「为什么首行是空的」。
+    if (r.error || r.signal) {
+      throw new Error(`入口超时或被信号终止（signal=${r.signal} error=${r.error && r.error.message}）`
+        + ` args=${JSON.stringify(args)} outLen=${out.length} err=${err.slice(0, 400)}`);
+    }
+    return { code: r.status, out, err, ms: Date.now() - started };
+  } finally {
+    try { rmSync(claudeSandbox, { recursive: true, force: true }); } catch { /* Windows 偶尔占用 */ }
   }
-  return { code: r.status, out, err, ms: Date.now() - started };
 }
 
 /** 一个临时目录，测试完删掉。**不碰真实 ~/.claude** —— 所有路径都从这里注入。 */
@@ -417,6 +437,18 @@ test('--json 与人类输出出自同一份数据（字段全在、且逐项对�
     assert.equal(data.summary.code, human.code, 'summary.code 必须等于真实退出码');
     assert.equal(data.plan.length, 8, 'plan 必须有 8 项（第 8 项是 run 进度，2026-11-14 加）');
 
+    // **前置条件：sources 那一项读的是注入的临时目录，不是真实 ~/.claude。**（DF-026）
+    // 没有这一条，run() 里的 CLAUDE_CONFIG_DIR 注入哪天被删掉，测试会静默退回到
+    // 读本机 ~/.claude —— 那正是这条用例偶发红的根源（实测：两次调用之间宿主多写
+    // 一份 sessions/*.json，`sessions 21` 就变 `22`，逐行对账在 sources 那行红）。
+    // 判据用 facts.claudeDir（结构化字段），不用文案 —— 文案改一次就失效（DF-076）。
+    const sandboxClaude = data.steps.find((s) => s.id === 'sources').facts.claudeDir;
+    assert.ok(
+      sandboxClaude.startsWith(tmpdir() + sep),
+      `sources 读的不是注入的临时目录（${sandboxClaude}）—— 它退回去读真实 ~/.claude 了，`
+      + '这条用例会随宿主状态随机红（DF-026）。检查 run() 的 CLAUDE_CONFIG_DIR 注入',
+    );
+
     const humanRows = human.out.split('\n').filter((l) => /^\[\s*\d+ms\]/.test(l));
     assert.equal(data.steps.length, humanRows.length,
       `人类输出 ${humanRows.length} 行 vs JSON ${data.steps.length} 个 step`);
@@ -603,9 +635,10 @@ test('负向：把「坏」并进「空」之后，空/坏不再可分 —— �
 
     const bad = join(dir, 'afile');
     writeFileSync(bad, 'x');
+    // 与 run() 同一约定：CLAUDE_CONFIG_DIR 指到临时目录，sources 那一项不读真实 ~/.claude。
     const r = spawnSync(process.execPath, [variant, 'doctor'], {
       encoding: 'utf8',
-      env: { ...process.env, CLAUDE_PROJECTS_DIR: bad },
+      env: { ...process.env, CLAUDE_PROJECTS_DIR: bad, CLAUDE_CONFIG_DIR: join(dir, 'fake-claude') },
     });
     const out = String(r.stdout || '');
     assert.ok(out.length > 0, `变异体必须真的跑起来（空输出说明 isDirect 判据失灵，负向测试是假的）\n${r.stderr}`);
@@ -627,7 +660,10 @@ test('负向：删掉 PLAN 头之后，首屏「先说计划」的判据必须�
       'lines.push(`overwatch doctor · 查 ${report.plan.length} 项前提 · 预算 ${report.budgetMs}ms（只查前提，不扫语料）`);',
       'lines.push(`overwatch doctor`);',
     ]]);
-    const r = spawnSync(process.execPath, [variant, 'doctor'], { encoding: 'utf8' });
+    const r = spawnSync(process.execPath, [variant, 'doctor'], {
+      encoding: 'utf8',
+      env: { ...process.env, CLAUDE_CONFIG_DIR: join(dir, 'fake-claude') },
+    });
     const out = String(r.stdout || '');
     assert.ok(out.length > 0, `变异体必须真的跑起来\n${r.stderr}`);
     const first = out.split('\n')[0];

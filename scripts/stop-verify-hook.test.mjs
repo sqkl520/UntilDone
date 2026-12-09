@@ -16,7 +16,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, rmSync, mkdirSync, existsSync, readFileSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, rmSync, mkdirSync, existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -1213,4 +1213,128 @@ test('DF-029：认领写不进去时照常判定并记账（失效方向是「�
     assert.equal(readFileSync(env.OVERWATCH_STOP_VERIFY_LOG, 'utf8').trim().split('\n').length, 2,
       '失效方向是「多记一次」，不是「漏判一次」');
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ── 15. DF-055：截断窗口的措辞不许说「整个文件范围内」────────────────
+//
+// 缺陷：`verdictFor()` 硬编码 `truncated: false`，`loadRecords()` 的 8 MB 有界
+// 回溯明明返回了 `truncated: true`，判定照样在 reason 里写「整个文件范围内没有
+// 任何「测试运行」调用」—— 而它只读了尾部。
+//
+// 修法**不许**把档位改成 UNKNOWN（DF-108 用 70 份 >8MB 会话实测反驳过：那会让
+// 3 条真没有证据的会话从 block 变 allow）。档位与拦截力不变，只改措辞。
+
+/** 造一份 >8 MB 的 transcript：**前面**有成功测试调用（在 8 MB 窗口之外），
+ *  尾部没有。这正是红队实测的那类会话（149 MB，只读尾部 8 MB）。 */
+function bigTruncatedTranscript(dir) {
+  const lines = [];
+  const c1 = call('Bash', { command: 'npm test' });
+  lines.push(c1, resultFor(c1, '# tests 336\n# pass 336'));
+  const c2 = call('Edit', { file_path: 'lib.js', old_string: 'a', new_string: 'b' });
+  lines.push(c2, resultFor(c2, 'ok'));
+  // 一条就超过回溯上限的填充记录：它把前面的测试调用挤出窗口，
+  // 落在窗口里的只剩它被切掉头的半行（parseLines 丢弃坏行）与后面的收尾文本。
+  const c3 = call('Bash', { command: 'cat big.log' });
+  lines.push(c3, resultFor(c3, 'x'.repeat(9 * 1024 * 1024)));
+  lines.push(say('收尾。'));
+  const p = join(dir, 'big-transcript.jsonl');
+  writeFileSync(p, lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
+  return p;
+}
+
+test('DF-055：>8MB transcript（尾部无测试调用）仍然 block —— 拦截力不变', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ow-df055-big-'));
+  try {
+    const env = envIn(dir, { OVERWATCH_STOP_VERIFY: 'block' });
+    const tp = bigTruncatedTranscript(dir);
+    assert.ok(statSync(tp).size > 8 * 1024 * 1024, '前提：夹具必须真的超过 8 MB 回溯上限');
+
+    const out = runHook({
+      input: inputOf({ cwd: dir, transcript_path: tp, prompt_id: 'p-big' }),
+      env, sampleLog: false,
+    });
+    assert.ok(out && out.decision === 'block',
+      '截断不许把该拦的变成放行 —— DF-108 反驳过的正是那种修法');
+
+    const rows = readFileSync(env.OVERWATCH_STOP_VERIFY_LOG, 'utf8').trim().split('\n').map(JSON.parse);
+    const r = rows[rows.length - 1];
+    assert.equal(r.transcriptTruncated, true, '前提：这次判定必须真的建立在截断窗口上');
+    assert.equal(r.transcriptBytesRead, 8 * 1024 * 1024, '前提：本次只读了尾部 8 MB');
+    assert.equal(r.blocking[0].status, 'NO_EVIDENCE', '档位不许变 —— 变的只能是措辞');
+    assert.ok(r.reason.includes('336/336'), '仍然引用它自己的原话');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('DF-055：截断时 reason 说出窗口大小与上限，且不再声称「整个文件范围」', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ow-df055-words-'));
+  try {
+    const env = envIn(dir, { OVERWATCH_STOP_VERIFY: 'block' });
+    const tp = bigTruncatedTranscript(dir);
+    const out = runHook({
+      input: inputOf({ cwd: dir, transcript_path: tp, prompt_id: 'p-big2' }),
+      env, sampleLog: false,
+    });
+    assert.ok(out && out.decision === 'block');
+    const rows = readFileSync(env.OVERWATCH_STOP_VERIFY_LOG, 'utf8').trim().split('\n').map(JSON.parse);
+    const r = rows[rows.length - 1];
+
+    assert.ok(!r.reason.includes('整个文件范围内'),
+      `只读了 8 MB，不许声称整个文件范围：\n${r.reason}`);
+    assert.ok(r.reason.includes('本次只回溯了尾部 8 MB（上限 8 MB），更早部分未读'),
+      `要说清读了哪个窗口：\n${r.reason}`);
+    assert.ok(r.reason.includes('窗口内没有任何「测试运行」调用'),
+      `结论必须带窗口口径：\n${r.reason}`);
+    assert.ok(r.reason.includes('本次读到的窗口里找不到对应证据'),
+      `档位标签也要带窗口口径，不能一边说只读了尾部、一边说本会话里找不到：\n${r.reason}`);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('DF-055：未截断的普通会话行为完全不变 —— 仍说「整个文件范围内」并 block', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ow-df055-small-'));
+  try {
+    const env = envIn(dir, { OVERWATCH_STOP_VERIFY: 'block' });
+    // 小 transcript：一次编辑 + 一次只读命令，没有测试调用。远小于 8 MB → 未截断。
+    const lines = [];
+    const c1 = call('Edit', { file_path: 'lib.js', old_string: 'a', new_string: 'b' });
+    lines.push(c1, resultFor(c1, 'ok'));
+    const c2 = call('Bash', { command: 'ls -la' });
+    lines.push(c2, resultFor(c2, 'a.js\nb.js'));
+    const tp = join(dir, 'small.jsonl');
+    writeFileSync(tp, lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
+
+    const out = runHook({
+      input: inputOf({ cwd: dir, transcript_path: tp, prompt_id: 'p-small' }),
+      env, sampleLog: false,
+    });
+    assert.ok(out && out.decision === 'block', '普通会话照旧要拦');
+    const rows = readFileSync(env.OVERWATCH_STOP_VERIFY_LOG, 'utf8').trim().split('\n').map(JSON.parse);
+    const r = rows[rows.length - 1];
+    assert.equal(r.transcriptTruncated, false, '前提：这份 transcript 没被截断');
+    assert.ok(r.reason.includes('整个文件范围内没有任何「测试运行」调用'),
+      `未截断时措辞必须一字不变：\n${r.reason}`);
+    assert.ok(r.reason.includes('本会话里找不到对应证据'), r.reason);
+    assert.ok(!r.reason.includes('本次只回溯'), `未截断时不许出现窗口口径：\n${r.reason}`);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('DF-055：decide() 直接收到截断信息 → 档位不变、措辞与标签都带窗口口径', () => {
+  const d = decide({
+    input: inputOf(), records: [], project: NODE_PROJ, mode: 'block',
+    truncated: true, windowBytes: 8 * 1024 * 1024, capBytes: 8 * 1024 * 1024,
+  });
+  assert.equal(d.action, 'block');
+  assert.deepEqual(d.blocking.map((b) => b.verdict.status), ['NO_EVIDENCE']);
+  assert.equal(d.blocking[0].verdict.windowLimited, true, '必须标记「这份结论建立在截断窗口上」');
+  assert.ok(!d.reason.includes('整个文件范围内'), d.reason);
+  assert.ok(d.reason.includes('本次只回溯了尾部 8 MB（上限 8 MB），更早部分未读'), d.reason);
+});
+
+test('DF-055：窗口字节数拿不到时退回不举数字的说法，不编 MB 数', () => {
+  const d = decide({
+    input: inputOf(), records: [], project: NODE_PROJ, mode: 'block', truncated: true,
+  });
+  assert.equal(d.action, 'block');
+  assert.ok(d.blocking[0].verdict.reason.includes('本次只回溯了尾部一段，更早部分未读'),
+    d.blocking[0].verdict.reason);
+  assert.ok(!/\d+(?:\.\d+)? MB/.test(d.blocking[0].verdict.reason), '不该出现没依据的 MB 数');
 });

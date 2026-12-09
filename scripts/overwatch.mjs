@@ -577,12 +577,17 @@ async function checkWatcherLive(env, timeoutMs, nowMs) {
       // 所以这里传 `logger: null` 且状态确定可读，不会触发改名。doctor 只读这条
       // 由 `doctor 只读：不新建 state.json、不改 state 目录里的文件` 那条测试守着。
       const state = JSON.parse(readFileSync(stateFile, 'utf8'));
+      // **读出见证连同它的故障原因**（DF-107 读侧，与 `--health` 同一条路）。
+      // 只传 `readProcWitness` 的话它把所有失败折成 null，doctor 就会把
+      // 「见证文件在、但读不出」说成「没有见证」—— 同一个缺陷换了个入口。
+      const procWitnessState = w.readProcWitnessDetailed(facts.stateDir);
       const health = await w.healthCheck(state, {
         nowMs,
         logHealth: w.readLogHealth(facts.stateDir),
         // **必须传见证**，否则进程层永远不会说话（`healthCheck` 只在 `procWitness !== undefined`
         // 时调 judge）。这是 `--health --json` 那条路上的同一个输入。
-        procWitness: w.readProcWitness(facts.stateDir),
+        procWitness: procWitnessState.witness,
+        procWitnessState,
       });
       body = JSON.stringify({ generatedAt: new Date().toISOString(), ...health });
       r = { ok: health.healthy === true, code: health.healthy ? 0 : 1, out: body, err: '', timedOut: false, via: 'in-process' };
@@ -599,12 +604,23 @@ async function checkWatcherLive(env, timeoutMs, nowMs) {
   if (parsed && typeof parsed === 'object' && typeof parsed.healthy === 'boolean') {
     facts.healthy = parsed.healthy;
     facts.reasons = Array.isArray(parsed.reasons) ? parsed.reasons : [];
-    // 人类可读的一行，仍从结构化字段生成 —— 不再从文本正则抽。
-    facts.verdict = parsed.healthy ? '运行中。所有层都在周期内' : '没有在工作';
+    // **「没有在工作」与「在工作但判活见证写不出来」必须分开说**（DF-107 读侧）。
+    // 后者是 `healthCheck` 给的 `witnessOnly` 布尔（心跳正常、只有见证层坏），
+    // 把它渲染成「没有在工作」是假话：进程在跑，是判活依据写不出来。
+    facts.witnessOnly = parsed.witnessOnly === true;
+    facts.verdict = parsed.healthy
+      ? '运行中。所有层都在周期内'
+      : facts.witnessOnly
+        ? '在工作，但判活见证写不出来（判活依据不可信）'
+        : '没有在工作';
     for (const layer of (Array.isArray(parsed.layers) ? parsed.layers : [])) {
       if (layer && typeof layer.name === 'string' && layer.stale != null) {
-        // 只用于显示；判据一律走 `facts.healthy`
-        facts.layers[layer.name] = layer.stale ? (layer.lastAt ? '过期' : '从未运行') : '正常';
+        // 只用于显示；判据一律走 `facts.healthy`。
+        // witness 层没有周期（不是「多久没扫」而是「上一轮写没写成」），
+        // 走「上次 X 前」的措辞会印成「witness 上次 过期前」—— 那句话什么也没说。
+        facts.layers[layer.name] = layer.name === 'witness'
+          ? (layer.stale ? '上一轮写失败' : '正常')
+          : (layer.stale ? (layer.lastAt ? '过期' : '从未运行') : '正常');
       }
     }
   } else {
@@ -638,6 +654,7 @@ function checkWatcher(result, env) {
     // `facts.healthy === true` 明明拿到了，`--json` 输出却是 `undefined`，
     // 于是总结行走进「没查」分支。
     healthy: typeof f.healthy === 'boolean' ? f.healthy : null,
+    witnessOnly: f.witnessOnly === true,
     reasons: Array.isArray(f.reasons) ? f.reasons : [],
     verdict: f.verdict ?? null,
     layers: f.layers || {},
@@ -650,7 +667,13 @@ function checkWatcher(result, env) {
   const shortcutText = facts.shortcutPresent === null
     ? '快捷方式 该平台没有启动文件夹（用 launchd / systemd）'
     : `快捷方式 ${yes(facts.shortcutPresent)}`;
-  const range = Object.entries(facts.layers).map(([k, v]) => (k === 'log' ? `log ${v}` : `${k} 上次 ${v}前`)).join(' · ');
+  const range = Object.entries(facts.layers).map(([k, v]) => {
+    if (k === 'log') return `log ${v}`;
+    // witness 层的值是「上一轮写失败 / 正常」，不是年龄 —— 套「上次 X 前」会印成
+    // 「witness 上次 上一轮写失败前」，一句读不懂的拼接。
+    if (k === 'witness') return `witness ${v}`;
+    return `${k} 上次 ${v}前`;
+  }).join(' · ');
   const text = [
     `启动器 ${yes(facts.launcherPresent)}`,
     shortcutText,
@@ -837,6 +860,9 @@ async function runDoctor(opts) {
   // 没判定 = 不许下结论（DF-068 修的正是「没查却说齐了」）。
   const watcherUnhealthy = watcherInstalled && watcherChecked && watcherHealthy === false;
   const watcherUnknown = watcherChecked && watcherHealthy === null && !watcherFacts.skipped;
+  // **「没在工作」与「在工作但判活见证写不出来」不是一回事**（DF-107 读侧）。
+  // 后者心跳是好的，坏的是判活依据；说成「没在工作」就是那句本仓最反对的假话。
+  const watcherWitnessBroken = watcherUnhealthy && watcherFacts.witnessOnly === true;
 
   const code = transcripts.kind === 'absent'
     ? EXIT.ABSENT
@@ -846,14 +872,18 @@ async function runDoctor(opts) {
     code,
     kind: transcripts.kind,
     watcherUnhealthy,
+    watcherWitnessBroken,
     watcherChecked,
     watcherHealthy,
     line: transcripts.kind === 'absent'
       ? `transcript 根不存在：${transcripts.facts.root} —— 先在这台机器上用一次 Claude Code，doctor 才有东西可查`
       : transcripts.kind === 'unreadable'
         ? `transcript 根读不出：${transcripts.facts.root}（${transcripts.facts.errno || '原因未知'}）—— 这是环境问题，不是「没有会话」`
-        // watcher 装了但判定为不健康 → 说真话（DF-068）。
-        : watcherUnhealthy
+        // 心跳正常、只坏了判活见证的写入 → 说清是「判活依据不可信」，不是「没在工作」（DF-107 读侧）。
+        : watcherWitnessBroken
+          ? `${transcripts.facts.projects} 个项目 / ${transcripts.facts.transcripts} 份 transcript —— **后台监视在跑，但判活见证写不出来**（见上面 watcher 那行），它此后退出时 --health 会拿旧见证给出看起来确定的错误结论`
+          // watcher 装了但判定为不健康 → 说真话（DF-068）。
+          : watcherUnhealthy
           ? `${transcripts.facts.projects} 个项目 / ${transcripts.facts.transcripts} 份 transcript —— **但后台监视装着却没在工作**（见上面 watcher 那行），「没有在等你」这类结论现在不可信`
           // watcher 那一项没跑（预算不够），或跑了但拿不到判据 → **不许说「齐了」**（DF-076）。
           // 一台慢机器上默认预算就会跳，实测 10 次里有 2 次。
