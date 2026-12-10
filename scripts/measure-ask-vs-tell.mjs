@@ -212,6 +212,13 @@ function headBytes(path, n) {
  * `i` 是本脚本自己的单调计数器：每条 tool_use（按 id 去重）、每条 user 记录各占一个，
  * 人类发言与写操作因此可以按 `i` 直接比较先后。
  *
+ * 读不到（ENOENT 等）：不抛，返回空时间线（`bytes: 0`）—— 与批量路径
+ * `catch { continue; }` 把这份文件当「没读到」的语义一致。2026-12-10
+ * （CI run 48552761250）：被导出探针直接调用时对不存在路径裸奔
+ * （eachLine 修在 measure-interventions.mjs，statSync 那侧修在这里），
+ * 本机曾有一个与探针路径同名的残留目录让 statSync 歪打正着，
+ * CI 干净的 Linux 上无此目录，ENOENT 直接红。
+ *
  * @param {string} path
  */
 export function readAskTimeline(path) {
@@ -282,7 +289,7 @@ export function readAskTimeline(path) {
   });
 
   let bytes = 0;
-  try { bytes = statSync(path).size; } catch { /* ignore */ }
+  try { bytes = statSync(path).size; } catch { /* 读不到 = 空时间线；逐行读取那侧（eachLine）同样不抛 */ }
   return {
     path, bytes, firstTs, writes, humans, asks,
     seq: Uint32Array.from(seq), humanAfterAsk, humanAfterAskCorrections,

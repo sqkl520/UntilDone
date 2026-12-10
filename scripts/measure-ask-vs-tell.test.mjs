@@ -434,3 +434,20 @@ test('formatReport 打印全部三组与两种口径，不隐藏任一栏', () =
     assert.ok(text.includes(s), s);
   }
 });
+
+// ── 不存在路径的安全回落（2026-12-10，CI run 48552761250）──────────────
+// 本导出被结构门的导出探针直接调用，探针喂的是不存在的路径。本机曾被
+// D:\nonexistent-ow-probe 历史残留目录救了，CI 干净的 Linux 上 ENOENT 直接红。
+// 修复后：读不到 = 空时间线，不抛 —— 与 run() 批量路径 catch { continue; } 同语义。
+// 路径选「确实不存在」的，在本机的脏盘上也是 ENOENT。
+test('readAskTimeline：不存在路径返回空时间线，bytes 如实为 0，不抛', () => {
+  const p = join(tmpdir(), 'ow-avt-enoent-nonexistent', 'x.jsonl');
+  let r;
+  assert.doesNotThrow(() => { r = readAskTimeline(p); });
+  assert.equal(r.bytes, 0);
+  assert.equal(r.writes.length, 0);
+  assert.equal(r.humans.length, 0);
+  assert.equal(r.asks.length, 0);
+  assert.equal(r.firstTs, null);
+  assert.equal(r.humanAfterAsk, 0);
+});

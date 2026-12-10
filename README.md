@@ -12,7 +12,7 @@
 ![CI](https://github.com/sqkl520/UntilDone/actions/workflows/validate.yml/badge.svg)
 ![Node](https://img.shields.io/badge/node-%E2%89%A518.20.4%20%C2%B7%20tests%2020.16%2B-blue?style=flat-square)
 ![Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen?style=flat-square)
-![Tests](https://img.shields.io/badge/regression%20tests-2175-brightgreen?style=flat-square)
+![Tests](https://img.shields.io/badge/regression%20tests-2179-brightgreen?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-green?style=flat-square)
 
 **零依赖** · **不用安装** · **不登录也能核对证据** —— `git clone` 之后 `node scripts/overwatch.mjs` 就行
@@ -177,7 +177,7 @@
 | 层 | 用了什么 |
 |---|---|
 | 运行时 | Node（工具 ≥ 18.20.4，测试 ≥ 20.16.0），**无 `package.json`、无 `node_modules`** |
-| 代码量 | 63 个生产脚本 + 61 个测试文件（2175 条回归测试，硬门数**真实注册**对账） |
+| 代码量 | 63 个生产脚本 + 61 个测试文件（2179 条回归测试，硬门数**真实注册**对账） |
 | 接口面 | 宿主 hooks（`PreToolUse` / `Stop`）+ 命令行 + 纯文本 / JSON 输出 |
 | 角色 | `.claude/agents/` 13 份 markdown 定义 + 1 个调度 skill（宿主直接加载） |
 | 存储 | 宿主 transcript 只读；自己的状态落在 `tasks/runs/`（gitignored）与用户状态目录 |
@@ -475,9 +475,9 @@ grep -h '"outcome":"blocked"' tasks/runs/stop-hook/*.jsonl \
 > 最后更新：**2026-11-30**。本表只记**实现状态**，不记「计划中的 fixN」——
 > 本仓库没有 tag、没有 Release，版本以 `main` 为准。
 >
-> **规模**（全部本机实测，可复算）：63 个生产脚本 · 61 个测试文件 · **2175 条回归测试** ·
+> **规模**（全部本机实测，可复算）：63 个生产脚本 · 61 个测试文件 · **2179 条回归测试** ·
 > 31 条结构硬门 · 13 份角色定义 · 15 份规格 · 5 份 ADR。
-> 台账 `tasks/dev-findings.md` 共 **122** 条 finding：92 条 `[fixed]`、**13 条 `[open]`**、
+> 台账 `tasks/dev-findings.md` 共 **123** 条 finding：92 条 `[fixed]`、**14 条 `[open]`**、
 > 10 条 `[wontfix]`、7 条 `[partially fixed]`、0 条 `[triaged]`（最后一条 `[triaged]`
 > 已转为其它状态，本档位当前为空）。
 > 旧版写「121 条 / open 19」是 DF-120 台账整理之前的值——它与新分布对不上。
@@ -524,7 +524,7 @@ grep -h '"outcome":"blocked"' tasks/runs/stop-hook/*.jsonl \
 ```bash
 node scripts/check-structure.mjs     # 结构硬门：31 项检查，0 违规才绿
 node scripts/check-links.mjs         # 文档相对链接不悬空（174 份 .md，0 断链）
-node --test scripts/                 # 全量回归：61 个文件、2175 条（注册数；pass/fail 以当场输出为准）
+node --test scripts/                 # 全量回归：61 个文件、2179 条（注册数；pass/fail 以当场输出为准）
 ```
 
 `check-structure.mjs` 与全量测试**都必须绿才能提交**。两条命令都在一秒到半分钟量级，
@@ -549,7 +549,7 @@ CI 上跑的是同一套（[`validate.yml`](.github/workflows/validate.yml)）�
   它只说事实，正好是排查需要的那一份。
 - **想改代码请先开个 Issue 说一声**，避免白写。
 - **安全报告**：**不要开公开 issue**，见 [`SECURITY.md`](SECURITY.md)。
-- **跑测试**：`node --test scripts/`（2175 条回归测试；**这个数字由硬门对账**：它 import 每个测试文件
+- **跑测试**：`node --test scripts/`（2179 条回归测试；**这个数字由硬门对账**：它 import 每个测试文件
   数**真实注册**了几条，与 `ℹ tests` 逐条相等，写错即红。所以照抄即可、不必手工数）。
 
 > **贡献者名单和 Star 曲线这里目前都没有。** star 数是 0，star-history 会画出一张空图；

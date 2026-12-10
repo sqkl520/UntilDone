@@ -5128,3 +5128,29 @@ node --test scripts/   → tests 2080 / pass 2073 / fail 5  （两次）
   却 `productRepo` 为假时，打一条 warn 而不是静默。
 - **状态**：open（维持；2026-12-08 四状态实测确认机制缺口原样存在，
   静默面精确为「checks.json 缺失或 productRepo 键缺失」两种）。
+
+### DF-123 [open] 全量测试并发跑时，变异测试的瞬态 `.neg-*.mjs` 会让 dispatch-coverage 的对照组偶发红
+
+- **发现于**：2026-12-11 修 CI run 48552761250（五个读盘导出探针 ENOENT）后的全量回归
+- **位置**：写侧 `scripts/compose-agent-prompt.test.mjs`（3 处）与
+  `scripts/forbidden-override.test.mjs`（1 处）往本仓 `scripts/` 写
+  `.neg-compose-l1-<pid>.mjs` 等 4 个瞬态变异副本；受影响侧
+  `scripts/dispatch-coverage.test.mjs` 的 `fixture()`（整仓复制）与
+  `syncClaimedNumbers()` 的 `scripts-readme` 替换（不带 `g` 标志）
+- **证据**：全量跑 2179 条出现 1 红：`dispatch-coverage.test.mjs` 对照组
+  「未改动的仓库全绿」exit 1，报 `[README.md] 第 478 行声称 scripts = 63，实际 64`。
+  隔离跑同文件 3/3 绿；再次全量 0 红。`fs.watch` 实录 scripts/ 目录：测试期间
+  8 次捕捉到瞬态 `.neg-*.mjs`（名字以点开头，git 看不见，`countFiles` 只按
+  后缀过滤所以计入），副本复制撞上瞬态文件的瞬间多出第 64 个非测试 .mjs；
+  `syncClaimedNumbers` 的 `scripts-readme` 替换没有 `g` 标志，只改 README 第 180 行
+  的声明、第 478 行那处没改到 → 对照组红在「数字对不上」。变异副本**必须**
+  落在 `scripts/` 下（它们靠相对路径 import 同目录模块，挪去 tmpdir 会
+  ERR_MODULE_NOT_FOUND、测的就不再是回退），所以「换个地方写」不成立。
+- **影响**：全量回归约 3 分钟窗口内可复现的偶发红（单次实测两连跑 1 红 1 绿）。
+  它会训练人忽略红——与本仓 DF-051 记的「夹具失败长得像被测代码失败」同型。
+- **建议归属**：两个方向任选：写侧给 `syncClaimedNumbers` 的三个
+  生产脚本声明替换全加 `g` 标志（最小修）；或复制 filter 排除 `/.neg-/`
+  开头的瞬态名（复制侧修）。动哪边都要补负向证据（把修法撤回 → 注入瞬态
+  文件 → 对照组必须红）。
+- **状态**：open（2026-12-11 登记；本轮修复任务范围内不动它，
+  机制实录见 docs/CHANGELOG.md 2026-12-11 条目「没做/没验证的」节）。

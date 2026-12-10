@@ -23,6 +23,64 @@
 
 ## [Unreleased]
 
+### 2026-12-11 CI 修（run 48552761250）：五个读盘导出的探针 ENOENT，测试数 2175 → 2179
+
+结构门在 CI（linux）上红：`checkImportable` 的导出探针给一批读盘函数喂
+`/nonexistent-ow-probe`，其中 5 个导出**裸 statSync/open，读不到就抛**，探针把异常
+记为失败，门 exit 1（`import 或调用导出函数时失败：ENOENT`）。本机同一批探针却是
+绿的——本机磁盘上恰好有一个与探针路径同名的目录（它并非纯历史残留：
+writeMarker 探针的字符串路径参数不走 env 强制，`writeMarker` 内部
+`mkdirSync(dirname, recursive)` 每次跑门都会重建它；目录在仓库外的盘根），
+`statSync` 歪打正着不炸。
+**门在 CI 上的红不是门错了，是它第一次有机会说真话**：这 5 个导出在批量路径里
+都有 `catch { continue; }`，单独被探针调用时却没人兜。
+
+修法（修在**被测函数**，不豁免探针——`PROBE_THROW_ALLOW` 保持 0 条）：
+读不到 = 空结果，与各自的批量 catch-continue 同语义，逐处注释写明：
+
+- `measure-interventions.mjs` 的 `eachLine`（statSync/openSync 失败即 return，
+  覆盖 `readAskTimeline` / `analyzeFile` / `readSessionDetail` 的读行路径）与
+  `analyzeTranscript`（stat 失败 size=0 → 空会话）；
+- `measure-ask-vs-tell.mjs` 的 `readAskTimeline` 尾部 stat（读行路径由 eachLine 覆盖）；
+- `measure-execution-phase.mjs` 的 `analyzeFile`（stat 失败 bytes=0/mtimeMs=0 →
+  `finalizeSession` 空会话）;
+- `measure-intervention-cost.mjs` 的 `readSessionDetail`（stat 失败 size=0）。
+
+全探针表排查（每个 `/nonexistent-ow-*` 喂点逐个实测）：同样的入参在其余
+~50 个读盘导出上（`loadRecords` / `loadSubagentRecords`（stop-verify-hook.mjs）/
+`probeDisk` / `sha256File` / `readHeadText`（claim-ledger.mjs）等）本就不抛、
+返回空结果，无需改动。
+
+负向证据（四个 `*.test.mjs`：新增 5 条用例 + 反转 1 条旧用例
+（`analyzeFile` 的「对不存在文件抛错」改为「返回空会话」），注册数净增 4：2175 → 2179）：
+每个修过的导出喂真不存在的路径（`tmpdir()` 下无父目录的文件），断言不抛且
+bytes=0 / 各计数=0 / 时间戳 null；另在临时副本里把 `analyzeFile` 改回裸抛形态
+（旧用例的形状）→ 探针红、点名 ENOENT。本地复现 CI 的办法：这 5 个导出直接喂
+一个**不存在的盘符**下的同路径（Windows 语义与 CI linux 的
+`/nonexistent-ow-probe` 等价——statSync 抛 ENOENT），修前 5 个全炸（真实输出：
+`ENOENT: no such file or directory, stat ...` ×5），
+修后全部返回空结果。门在该语义下 exit 0（31 条检查全过）。
+
+配套：文档的回归测试数 13 处同步 2175 → 2179（README ×5 / README-EN ×5 /
+CLAUDE.md / docs/GUIDE.md / validate.yml 注释；grep "2179" 五文件实测 13 处命中，
+grep "2175" 五文件 0 命中）。
+
+**没做 / 没验证的（如实记）**：
+
+- 全量 `node --test scripts/`（2179 条）：一次 exit 0（`pass 2176 / fail 0 /
+  skipped 3`，skip 均为既有环境门），另一次同树跑了 1 红——
+  `dispatch-coverage.test.mjs` 的对照组红在「README 第 478 行声称 scripts = 63，
+  实际 64」。复盘（fs.watch 实录）：`compose-agent-prompt.test.mjs` ×3 与
+  `forbidden-override.test.mjs` ×1 会往本仓 `scripts/` 写瞬态变异副本
+  （`.neg-compose-l1-*.mjs` 等，名字以点开头所以 git 看不见），副本必须落在
+  scripts/ 下（变异体靠相对路径 import 同目录模块）；`dispatch-coverage.test.mjs`
+  的 fixture 整仓复制撞上瞬态文件的瞬间，副本里就多出 64 个非测试 .mjs，而
+  `syncClaimedNumbers` 的 `scripts-readme` 替换不带 `g` 标志只改第 180 行、
+  478 行那处没改到 → 对照组红。**既有 flake，与本轮 5 个导出的修复无关**
+  （隔离跑 dispatch-coverage 3/3 绿；再次全量 0 红）。机制实录
+  （fs.watch 抓到的名字与 64/65 计数）记在此处备查，flake 本体未修——
+  超出本条任务范围，欠条转台账。
+
 ### 2026-12-10 六路证据门修复集成：探针 arity、台账判据、论据数字对账、判活读侧、截断措辞；测试数同步 2153 → 2175
 
 本条集成收口三条工作路的产出（gate / docsnum / ledger），并修复对抗票点名的 blocker

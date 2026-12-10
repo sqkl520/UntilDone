@@ -89,12 +89,22 @@ const ASK_ANSWER = /Your questions have been answered|The user answered/;
  * 用 StringDecoder 而不是 `buf.toString('utf8')`：后者在多字节字符跨块边界时
  * 会产生乱码字符（实测中文 transcript 上会把「继续」切成两半）。
  *
+ * 读不到（ENOENT 等）：不抛，直接返回 —— 与批量路径的 `catch { continue; }`
+ * 同一语义（读不到 = 这份文件没有内容）。2026-12-10（CI run 48552761250）：
+ * 本函数被导出探针直接调用时对不存在路径裸奔（openSync 直接抛），
+ * 本机曾有一个与探针路径同名的残留目录让 statSync/open 歪打正着，
+ * CI 干净的 Linux 上无此目录，ENOENT 直接红。
+ * 同一修复也覆盖了它的三个调用方 readAskTimeline / analyzeFile / readSessionDetail
+ * —— 它们原本同样裸奔（statSync 直接抛），修在这里等于修了四处。
+ *
  * @param {string} path
  * @param {(line: string, byteOffset: number) => void} onLine
  */
 export function eachLine(path, onLine) {
-  const fd = openSync(path, 'r');
-  const size = statSync(path).size;
+  let size;
+  try { size = statSync(path).size; } catch { return; }
+  let fd;
+  try { fd = openSync(path, 'r'); } catch { return; }
   const buf = Buffer.allocUnsafe(CHUNK);
   const dec = new StringDecoder('utf8');
   let carry = '';
@@ -343,7 +353,8 @@ export function avoidabilityOf(event, ctx = {}) {
  * }}
  */
 export function analyzeTranscript(path, sinceMs) {
-  const size = statSync(path).size;
+  let size = 0;
+  try { size = statSync(path).size; } catch { /* 读不到 = 空会话，与批量路径 catch-continue 同语义 */ }
   let sessionId = null;
   let firstTs = null;
   let lastTs = null;

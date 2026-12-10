@@ -435,3 +435,27 @@ test('run：同一 sessionId 的多份落盘只算一个会话（保留最完整
     assert.equal(res.summary.totals.humanTurns, 4);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+// ── 不存在路径的安全回落（2026-12-10，CI run 48552761250）──────────────
+// 这两个导出被结构门的导出探针直接调用，探针喂的是不存在的路径。
+// 本机曾被 D:\nonexistent-ow-probe 历史残留目录救了（statSync 成功），
+// CI 干净的 Linux 上 ENOENT 直接红。修复后：读不到 = 空结果，不抛 ——
+// 与 run() 批量路径 catch { continue; } 把这份文件当「没读到」的语义一致。
+// 这里的断言用「确实不存在的路径」，在本机的脏盘上也是 ENOENT。
+const ENOENT_PATH = join(tmpdir(), 'ow-mi-enoent-nonexistent', 'x.jsonl');
+
+test('eachLine：不存在路径不抛，不回调任何行（与批量 catch-continue 同语义）', () => {
+  let called = 0;
+  assert.doesNotThrow(() => eachLine(ENOENT_PATH, () => { called++; }));
+  assert.equal(called, 0);
+});
+
+test('analyzeTranscript：不存在路径返回空会话，bytes 如实为 0', () => {
+  let r;
+  assert.doesNotThrow(() => { r = analyzeTranscript(ENOENT_PATH); });
+  assert.equal(r.bytes, 0);
+  assert.equal(r.humanTurns, 0);
+  assert.equal(r.assistantStops, 0);
+  assert.deepEqual(r.events, []);
+  assert.equal(r.sessionId, null);
+});

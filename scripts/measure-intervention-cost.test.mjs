@@ -451,3 +451,20 @@ test('formatReport 打印去重两层与分组变化', () => {
   assert.match(text, /第二层/);
   assert.match(text, /A 14 → 7/);
 });
+
+// ── 不存在路径的安全回落（2026-12-10，CI run 48552761250）──────────────
+// 本导出被结构门的导出探针直接调用，探针喂的是不存在的路径。本机曾被
+// D:\nonexistent-ow-probe 历史残留目录救了，CI 干净的 Linux 上 ENOENT 直接红。
+// 修复后：读不到 = 空明细，不抛 —— 与 run() 批量路径 catch { continue; } 同语义。
+// 路径选「确实不存在」的，在本机的脏盘上也是 ENOENT。
+test('readSessionDetail：不存在路径返回空明细，bytes 如实为 0，不抛', () => {
+  const p = join(tmpdir(), 'ow-ic-enoent-nonexistent', 'x.jsonl');
+  let r;
+  assert.doesNotThrow(() => { r = readSessionDetail(p); });
+  assert.equal(r.bytes, 0);
+  assert.equal(r.writes.length, 0);
+  assert.equal(r.humans.length, 0);
+  assert.equal(r.records, 0);
+  assert.equal(r.firstTs, null);
+  assert.equal(r.lastTs, null);
+});
