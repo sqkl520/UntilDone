@@ -294,6 +294,13 @@ export function recordSignature(o) {
  * 索引 `i` 是本脚本自己的单调计数器：每条 tool_use（按 id 去重）、每条 user 记录
  * 各占一个。人类发言与写操作因此可以按 `i` 直接比较先后。
  *
+ * 读不到（ENOENT 等）：不抛，返回空明细（`bytes: 0`）—— 与批量路径
+ * `catch { continue; }` 把这份文件当「没读到」的语义一致。2026-12-10
+ * （CI run 48552761250）：被导出探针直接调用时对不存在路径裸奔
+ * （statSync 直接抛），本机曾有一个与探针路径同名的残留目录让
+ * statSync 歪打正着，CI 干净的 Linux 上无此目录，ENOENT 直接红。
+ * 逐行读取那侧（eachLine）修在 measure-interventions.mjs。
+ *
  * @param {string} path
  */
 export function readSessionDetail(path) {
@@ -356,7 +363,8 @@ export function readSessionDetail(path) {
     humans.push({ i: idx, text: t });
   });
 
-  const st = statSync(path);
+  let st;
+  try { st = statSync(path); } catch { st = { size: 0 }; }
   return {
     path, firstTs, lastTs, bytes: st.size,
     writes, humans, asks,

@@ -100,14 +100,31 @@ function stripLongStrings(s, minLen = 40) {
   // 2026-11-01 实测：真实语料里 52,309 条 Bash 命令，最慢的一条 **11.3ms 处理 207 字符**——
   // 那不是正则回溯，是**字符串拼接的 O(n²)**：V8 里每次 += 都可能重新分配。
   // 改成数组累加后同一批命令总耗时从 5894ms 降到 ~3100ms。
+  //
+  // ── 2026-11-29（DF-112）：上一次只改了一半，引号外的字符仍是 O(n²) ──────
+  //
+  // 旧实现的 `plain += ch` 处理的是**引号之间以外**的普通字符 —— 那一条没进数组，
+  // 仍是逐字符拼接。实测（`echo '<3200 个 x>' done` 形态，引号外 6400 字符）：
+  //   长度 32 倍 → 中位耗时 **13.8 倍**（small=7.3ms large=100.6ms）。
+  // 为什么两年没被发现：旧测试的夹具是 `cd "<6400 个 x>" && echo done` ——
+  // 长串在**引号里**，走 `parts.push` 分支（线性），而风险在**引号外**。
+  // 夹具量错了地方，于是一条真 O(n²) 一直绿着。
+  //
+  // 修法：普通字符也走「记录起点、遇到边界再 slice」而不是逐字符拼接。
+  // slice 是 O(k) 但只做一次，整段仍是线性。
   const parts = [];
   let i = 0;
-  let plain = '';          // 连续的非引号字符攒起来一次性 push
   const n = s.length;
   while (i < n) {
     const ch = s[i];
-    if (ch !== '"' && ch !== "'") { plain += ch; i++; continue; }
-    if (plain) { parts.push(plain); plain = ''; }
+    if (ch !== '"' && ch !== "'") {
+      // 一路扫到下一个引号，**一次 slice** 取整段 —— 不逐字符拼。
+      let j = i;
+      while (j < n && s[j] !== '"' && s[j] !== "'") j++;
+      parts.push(s.slice(i, j));
+      i = j;
+      continue;
+    }
     // 找闭合引号（跳过转义）
     let j = i + 1;
     let closed = false;
@@ -121,7 +138,6 @@ function stripLongStrings(s, minLen = 40) {
     parts.push(body.length >= minLen ? `${ch}<str>${ch}` : s.slice(i, j + 1));
     i = j + 1;
   }
-  if (plain) parts.push(plain);
   return parts.join('');
 }
 

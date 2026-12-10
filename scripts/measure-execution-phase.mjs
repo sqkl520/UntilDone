@@ -1147,6 +1147,14 @@ const RELEVANT = ['"type":"assistant"', '"type":"user"'];
 
 /**
  * 分析一个 transcript 文件。
+ *
+ * 读不到（ENOENT 等）：不抛，返回空会话（`bytes: 0`）—— 与批量路径
+ * `catch { continue; }` 把这份文件当「没读到」的语义一致。2026-12-10
+ * （CI run 48552761250）：被导出探针直接调用时对不存在路径裸奔
+ * （statSync 直接抛），本机曾有一个与探针路径同名的残留目录让
+ * statSync 歪打正着，CI 干净的 Linux 上无此目录，ENOENT 直接红。
+ * 逐行读取那侧（eachLine）修在 measure-interventions.mjs。
+ *
  * @param {string} path
  */
 export function analyzeFile(path) {
@@ -1160,8 +1168,10 @@ export function analyzeFile(path) {
     try { o = JSON.parse(line); } catch { return; }
     absorbRecord(acc, o);
   });
-  const st = statSync(path);
-  return finalizeSession(acc, { path, bytes: st.size, mtimeMs: st.mtimeMs });
+  let bytes = 0;
+  let mtimeMs = 0;
+  try { const st = statSync(path); bytes = st.size; mtimeMs = st.mtimeMs; } catch { /* 读不到 = 空会话 */ }
+  return finalizeSession(acc, { path, bytes, mtimeMs });
 }
 
 /** CLI 主流程：列文件 → 逐份分析 → 按 sessionId 去重 → 汇总。 */

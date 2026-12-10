@@ -21,7 +21,1580 @@
 
 ---
 
-## [Unreleased] - 2026-11-22 规范声称「递归深度 3 层」，实际恒为 1 层（DF-077 / DF-078）
+## [Unreleased]
+
+### 2026-12-11 CI 修（run 48552761250）：五个读盘导出的探针 ENOENT，测试数 2175 → 2179
+
+结构门在 CI（linux）上红：`checkImportable` 的导出探针给一批读盘函数喂
+`/nonexistent-ow-probe`，其中 5 个导出**裸 statSync/open，读不到就抛**，探针把异常
+记为失败，门 exit 1（`import 或调用导出函数时失败：ENOENT`）。本机同一批探针却是
+绿的——本机磁盘上恰好有一个与探针路径同名的目录（它并非纯历史残留：
+writeMarker 探针的字符串路径参数不走 env 强制，`writeMarker` 内部
+`mkdirSync(dirname, recursive)` 每次跑门都会重建它；目录在仓库外的盘根），
+`statSync` 歪打正着不炸。
+**门在 CI 上的红不是门错了，是它第一次有机会说真话**：这 5 个导出在批量路径里
+都有 `catch { continue; }`，单独被探针调用时却没人兜。
+
+修法（修在**被测函数**，不豁免探针——`PROBE_THROW_ALLOW` 保持 0 条）：
+读不到 = 空结果，与各自的批量 catch-continue 同语义，逐处注释写明：
+
+- `measure-interventions.mjs` 的 `eachLine`（statSync/openSync 失败即 return，
+  覆盖 `readAskTimeline` / `analyzeFile` / `readSessionDetail` 的读行路径）与
+  `analyzeTranscript`（stat 失败 size=0 → 空会话）；
+- `measure-ask-vs-tell.mjs` 的 `readAskTimeline` 尾部 stat（读行路径由 eachLine 覆盖）；
+- `measure-execution-phase.mjs` 的 `analyzeFile`（stat 失败 bytes=0/mtimeMs=0 →
+  `finalizeSession` 空会话）;
+- `measure-intervention-cost.mjs` 的 `readSessionDetail`（stat 失败 size=0）。
+
+全探针表排查（每个 `/nonexistent-ow-*` 喂点逐个实测）：同样的入参在其余
+~50 个读盘导出上（`loadRecords` / `loadSubagentRecords`（stop-verify-hook.mjs）/
+`probeDisk` / `sha256File` / `readHeadText`（claim-ledger.mjs）等）本就不抛、
+返回空结果，无需改动。
+
+负向证据（四个 `*.test.mjs`：新增 5 条用例 + 反转 1 条旧用例
+（`analyzeFile` 的「对不存在文件抛错」改为「返回空会话」），注册数净增 4：2175 → 2179）：
+每个修过的导出喂真不存在的路径（`tmpdir()` 下无父目录的文件），断言不抛且
+bytes=0 / 各计数=0 / 时间戳 null；另在临时副本里把 `analyzeFile` 改回裸抛形态
+（旧用例的形状）→ 探针红、点名 ENOENT。本地复现 CI 的办法：这 5 个导出直接喂
+一个**不存在的盘符**下的同路径（Windows 语义与 CI linux 的
+`/nonexistent-ow-probe` 等价——statSync 抛 ENOENT），修前 5 个全炸（真实输出：
+`ENOENT: no such file or directory, stat ...` ×5），
+修后全部返回空结果。门在该语义下 exit 0（31 条检查全过）。
+
+配套：文档的回归测试数 13 处同步 2175 → 2179（README ×5 / README-EN ×5 /
+CLAUDE.md / docs/GUIDE.md / validate.yml 注释；grep "2179" 五文件实测 13 处命中，
+grep "2175" 五文件 0 命中）。
+
+**没做 / 没验证的（如实记）**：
+
+- 全量 `node --test scripts/`（2179 条）：一次 exit 0（`pass 2176 / fail 0 /
+  skipped 3`，skip 均为既有环境门），另一次同树跑了 1 红——
+  `dispatch-coverage.test.mjs` 的对照组红在「README 第 478 行声称 scripts = 63，
+  实际 64」。复盘（fs.watch 实录）：`compose-agent-prompt.test.mjs` ×3 与
+  `forbidden-override.test.mjs` ×1 会往本仓 `scripts/` 写瞬态变异副本
+  （`.neg-compose-l1-*.mjs` 等，名字以点开头所以 git 看不见），副本必须落在
+  scripts/ 下（变异体靠相对路径 import 同目录模块）；`dispatch-coverage.test.mjs`
+  的 fixture 整仓复制撞上瞬态文件的瞬间，副本里就多出 64 个非测试 .mjs，而
+  `syncClaimedNumbers` 的 `scripts-readme` 替换不带 `g` 标志只改第 180 行、
+  478 行那处没改到 → 对照组红。**既有 flake，与本轮 5 个导出的修复无关**
+  （隔离跑 dispatch-coverage 3/3 绿；再次全量 0 红）。机制实录
+  （fs.watch 抓到的名字与 64/65 计数）记在此处备查，flake 本体未修——
+  超出本条任务范围，欠条转台账。
+
+### 2026-12-10 六路证据门修复集成：探针 arity、台账判据、论据数字对账、判活读侧、截断措辞；测试数同步 2153 → 2175
+
+本条集成收口三条工作路的产出（gate / docsnum / ledger），并修复对抗票点名的 blocker
+（集成时文档数字与实测脱节）。六条 finding 的修法与负向证据分述如下。
+
+#### DF-122：探针的 arity 假象与异常吞没（`checkImportable` 机制重写）
+
+旧机制两个洞，都是「覆盖了但结论被扔掉」：
+
+- `eval("[" + src + "]")` 给每个实参列表**多包一层数组**：`'[a, b]'`（两个实参）变成
+  `[[a, b]]`（一个实参）。JS 不查 arity，函数「没炸」就成了通过的假象——618 条探针里
+  442 条的 arity 全是假的。
+- `catch` 只认 `ReferenceError`，其余异常静默放过；异步 rejection 走
+  `await r.catch(() => {})`，**连 catch 块都进不去**。「函数在任何输入下都炸」与
+  「函数工作正常」在屏幕上同形。
+
+修法（`scripts/check-structure.mjs`）：
+
+- 探针值改为**实参列表本身**（`v(...a)`），求值后不再包层；
+- 同步抛与异步 rejection 一律记 failures，错误类型与消息进汇总（截 140 字）；
+- 同名但签名不同的导出改走新表 `PROBE_ARGS_BY_MODULE`（键 `模块:导出`，命中优先于
+  两张扁平表）——`formatReport` 有 10 个模块各自实现、签名完全不同，扁平表只可能
+  命中其中一个的形状；
+- 唯一豁免 = `PROBE_THROW_ALLOW` 逐条登记（键必须模块限定），且豁免条目必须打印
+  成提示——**不可见的豁免是另一种静默**。该表当前为空：618 条探针在新语义下全部
+  不抛（2026-12-09 实测）。
+
+负向证据（`scripts/gate-probe.test.mjs`，4 条用例，全部真跑硬门子进程）：
+(a) 把求值改回旧双层包裹 → 门红且输出具体 `TypeError`（`formatReport` /
+`makeNonce` 等的 arity 假象以可见形态回归）；(b) 夹具导出同步 `throw TypeError` →
+门红并点名模块与导出；(c) 夹具返回 rejected Promise → 门红；(d) 登记
+`PROBE_THROW_ALLOW` 后同一条炸法不进违规但**必须打印豁免提示**，撤销登记后
+同一炸法必须红。
+
+#### DF-122 第二半：台账判据补洞（`checkLedger` 两条硬判据）
+
+旧判据 `^(DF-\d{3}) \[` 让两类标题**从解析里静默消失**：编号后带字
+（`### DF-021 的残留风险 [open] …`）与完全没有 `[状态]` 段（`### DF-069 修了：…`）。
+实测 HEAD 上台账 126 个 `^### DF-` 标题里 5 个是这种形状，而状态枚举、open 计数、
+README 对账全部看不见它们。修法（「新债严、旧债宽」分界）：
+
+- **判据一（标题格式）**：每个 `^### DF-` 标题必须形如 `DF-三位数字 [枚举状态]`，
+  否则红。格式不合的标题会被所有统计静默跳过——改标题，不加宽容解析。
+- **判据二（开放条目的状态行）**：状态属于开放类（open / triaged / scheduled /
+  partially fixed）的条目，正文必须有 `**状态**：` 行；已收口条目（fixed /
+  wontfix）豁免——实测 122 条严格条目里 95 条没有状态行且全部已收口，
+  给它们补零信息状态行是用格式噪声换绿灯。
+
+台账本体已按新判据整理（`tasks/dev-findings.md`）：122 个标题全部合规
+（fixed 92 / open 13 / partially fixed 7 / wontfix 10，triaged 0），开放类 20 条
+全部有 `**状态**：` 行。另按台账自己的证据纪律给五条 fixed 条目（DF-006 / DF-010 /
+DF-056 / DF-087 / DF-069）补「证据已不可复核（2026-12-10 补注）」——数据源随
+2026-12-05 重装消失，**「不可复核」不等于「没有」**，原始数字保留。
+
+负向证据（`scripts/gate-ledger.test.mjs`，8 条用例，最小台账夹具 + 真跑硬门）：
+编号后带字 / 缺 `[状态]` 段 / `[bogus-state]`（带连字符，旧窄正则的洞）/
+`[partially fixed]` 计入开放类 / 开放条目缺状态行 / 标题正文矛盾——六条全部
+门红且点名；合规台账对照组零 dev-findings 违规；fixed 条目缺状态行不红。
+
+#### DF-109 最小版：论据数字与产生它的计算绑定（`checkClaimedNumbers` 新检查）
+
+README / 台账里当**论据**用的数字（「共 N 条 finding」「+ N 个测试文件」）从来没有
+机制核过——DF-109 记了同一形态重复四次，每一次都是事后人工发现，没有一次被门抓住。
+新检查（`scripts/check-claimed-numbers.mjs` + `check-structure.mjs` 的
+`checkClaimedNumbers` + `check-config.mjs` 的 `CHECK_DOMAINS` 登记
+`claimedNumbers: 'product'`）：声明（`CLAIMS` 22 条，本仓的句子）→ 取数
+（`stopHookStats` / `findingsStats` / `countFiles`，口径与 README 的复算命令逐字一致）
+→ 比对（`scanClaimedNumbers`）。三种结果三种处置：
+
+- 数字对不上 → failures → 门**红**；
+- 数据源不在盘上（干净 clone 没有 gitignore 掉的运行台账）→ unavailable →
+  打「本轮判不了」，**不计入通过**——「判不了」不等于「没有」；
+- 声明匹配不到（措辞改了）→ misses → 提示，判据不许静默失去输入。
+
+`CHECK_NAMES` 由 30 变 31；五个导出已登记进 `checkImportable` 的参数表与注册表
+（2026-12-10 集成时补——四个纯读盘函数进 `PROBE_ARGS` 实际调用，`CLAIMS` 是
+冻结数据登记在 `REGISTERED`）。本检查上线当天就抓到了真红：集成时 README 六处
+`testFiles = 58` 对不上实测 61（见下方「集成同步」）。
+
+负向证据（`scripts/gate-claimed.test.mjs`，10 条用例）：取数口径三条
+（「判不了=null、0 是合法值」、严格标题计数、后缀过滤）+ CLAIMS 五量形状 +
+数字不符 → failures（带 claimed / actual / line）+ 数字一致 → 不进 failures +
+数据源缺失 → unavailable 且与 failures 互斥 + 措辞漂移 → misses；端到端在整仓
+副本里把 README 的「共 N 条 finding」改错一位 → 硬门红并点名声明 id。
+
+#### DF-055：截断后「整个文件范围内没有」的陈述失实（措辞修法，拦截力不变）
+
+`stop-verify-hook.mjs` 的 `verdictFor()` 硬编码 `truncated: false`：transcript 的
+8 MB 有界回溯明明只读了尾部，判定照样写「整个文件范围内没有任何 X 调用」。
+修法受 DF-108 的实测反驳约束——直接把 `truncated` 透传成 `UNKNOWN` 会让 3 条本该
+block 的真实会话变 allow（那 3 条按整文件全读核对**真的没有证据**）。把「措辞错」
+修成「漏判」是本仓最反对的形态，所以走新参数 `truncatedPolicy: 'no-evidence'`：
+档位与拦截力**完全不变**，只有「整个文件范围内」换成「本次只回溯了尾部 X MB
+（上限 Y MB），更早部分未读」（`verify-claims.mjs` 的 `truncationWindowNote`，
+窗口字节数拿不到时退回不举数字的说法，不编 MB 数）。`classifyEvidence` 默认口径
+（`truncatedPolicy: 'unknown'`）一个字不改，CLI 判据不受影响。
+
+负向证据（`stop-verify-hook.test.mjs` 5 条 + `verify-claims.test.mjs` 7 条）：
+`no-evidence` 口径下档位仍是 `NO_EVIDENCE`（不退回 UNKNOWN）；reason 带窗口
+大小与上限且不再声称「整个文件范围」；未截断时与默认口径逐字相同；窗口字节数
+未知时不编 MB 数；负向用例证明「若退回默认分支档位会变 UNKNOWN——本仓拒绝那种修法」。
+
+#### DF-107 读侧收尾：doctor 内联路径不再把「见证写不出来」说成「没在工作」
+
+写侧静默已在 `87d3b89` 修掉（`87d3b89`：判活见证写失败不再静默）。本轮收尾读侧
+最后一条路：`overwatch.mjs` doctor 的内联 `healthCheck` 调用原来只传
+`readProcWitness()`（把所有读失败折成 null），「见证文件在、但读不出」被说成
+「没有见证」。现在传 `readProcWitnessDetailed()` + `procWitnessState`，并把
+`healthCheck` 给出的 `witnessOnly`（心跳正常、只有见证层坏）渲染成
+「在工作，但判活见证写不出来（判活依据不可信）」，与「没有在工作」**分开说**；
+witness 层的显示值（「上一轮写失败 / 正常」）不再套「上次 X 前」的年龄措辞。
+配套：`watch.mjs` 的 `runTick` 把写侧事故覆盖写进 `state.lastTickErrors`
+（成功一轮清空——描述现状，不是历史），`healthCheck` 读到非空即判不健康；
+`loadState` 与 `healthCheck` 对该字段各做一次形状校验（坏文件把「看不见」换成
+「`--health` 抛错」比原缺陷更坏）。
+
+负向证据（`watch.test.mjs` 6 条 + `overwatch.test.mjs` 1 条）：写失败落进
+state.json 且 `--health` 能看见；下一轮成功清掉留痕；坏 state.json 不许把
+`--health` 炸掉；proc.json 正常时不误伤；doctor 内联路径把「见证读不出」说成
+读不出；doctor 的 verdict 与总结行把「见证写不出来」与「没在工作」分开。
+
+#### 文档假话订正（DF-038 的第四次变体）
+
+`docs/CAPABILITIES.md` §3.5、`templates/pre-write-gate.settings.json`、
+本文件 2026-11-19 条目三处仍写「`question-audit.mjs` 主分支硬编码只认
+`AskUserQuestion`，只有 `ExitPlanMode` 的会话闸门数 1、审计数 0」——而
+`53d007f` 已让主分支走 `isAskToolName()` 并加了 `ExitPlanMode` 分支。实测
+（`node -e` 直接调 `scanSession()`，transcript 只含一条 `ExitPlanMode`）：
+
+```
+{ "askCalls": 1, "distinctQuestions": 1, "firstAsk": 1, "questionsKnown": 1 }
+```
+
+三处改为「三处实现不同、行为一致」，历史条目不改写正文，加【2026-12-08 更正】
+指向本条。同批：`docs/CAPABILITIES.md` 的 `install-watcher.mjs status` 补三档
+退出码语义（`0` / `1` 安装坏 / `2` 存活坏，处置不同）；`check-links` 实测
+174 份 .md / 150 链接 / 0 断链，两处「170 份」订正。
+
+#### 集成同步（本条提交当场修的 blocker）
+
+三条工作路并发收尾后，测试注册数从 2153 漂到 2175（`gate-probe` / `gate-ledger` /
+`gate-claimed` 三个新测试文件 + 四份既有测试文件新增 22 条用例，共 61 个文件），
+而文档停在 2153 / 58——对抗票点名的 13 条违规，全部是这一处脱节，集成时一次改齐：
+
+| 文档 | 写点 | 原文 | 实测 |
+|---|---|---|---|
+| `README.md` | 徽章 / 规模行 / 运行段 / 贡献段 / 代码量表 | 2153 条 ×4、58 个测试文件 ×3 | **2175 条 / 61 个测试文件** |
+| `README-EN.md` | 徽章 / 规模行 / 运行段 / 贡献段 / 代码量表 | 同上五处 | 同上 |
+| `CLAUDE.md` | 常用命令注释 | 2153 | 2175 |
+| `docs/GUIDE.md` | 测试数声明 | 58 个文件 / 2153 条 | 61 个 / 2175 条 |
+| `.github/workflows/validate.yml` | 硬门注释 | 2153 | 2175 |
+
+取数命令：`node -e "import('./scripts/regression-count.mjs').then(m => m.countRegisteredTests('scripts').then(console.log))"`
+→ `count: 2175, files: 61, errors: 0`（win32 与 linux 平台同数，门在报红时已复数）。
+testFiles 六处由 `checkClaimedNumbers` 的六条声明对账（61）。
+
+另两处集成修复：
+
+- `check-structure.mjs` 的 `checkLedger` 注释里两处快照数已过期
+  （「开放类 19 条」「98 条没有状态行」），按 2026-12-10 复算改为 20 / 95
+  （122 条严格条目：closed 102 条里 7 条有正文状态行）。
+- `check-config.test.mjs` 两处夹具（`makeProject` / `makeAlienProject`）的
+  import 闭包清单补 `check-claimed-numbers.mjs`——`check-structure.mjs` 新
+  import 它之后，旧夹具在临时项目里 `ERR_MODULE_NOT_FOUND` 崩，与 2026-11-22
+  的坑同型第二次，注释已记。
+
+#### 验证（全部真实跑，本机 2026-12-10）
+
+- `node scripts/check-structure.mjs` → **exit 0**，「✓ 已执行的 31 条检查全部通过」
+  （4 处未跑为既有目录缺失：`rules/` / `spec-adr/` 不存在、两个本机私有路径跳过）。
+- `node --test scripts/` → **exit 0**：`ℹ tests 2175 / pass 2172 / fail 0 /
+  skipped 3`（3 条 skip 全在 `entry-symlink` / `pre-write-gate` /
+  `probe-parser-divergence.test.mjs` 的环境门，与本轮改动无关，49.2s）。
+- `node scripts/check-links.mjs` → exit 0，「扫描 174 份 .md，检查 150 个相对链接，
+  0 个断链」。
+- 负向证据四组（临时副本 `git archive HEAD` + 工作树改动覆盖，真实输出）：
+  (a) README 的 `+ 61 个测试文件` 改成 59 → 门 exit 1，点名
+  「第 180 行声称 testFiles = 59，实际 61（声明 test-files-readme-size）」；
+  (b) 从 `REGISTERED` 删掉五个导出的登记行 → 五条「未登记」提示原样回归；
+  (c) 删掉 DF-019（open）的 `**状态**：` 行 → 门 exit 1，点名
+  「DF-019 标题是 [open]（开放类），正文没有 `**状态**：` 行」；
+  (d) CLAUDE.md 的 2175 改回 2153 → 门 exit 1，报「回归测试数写的是 2153，
+  实跑注册 2175 条（61 个文件）；换成 linux 平台也是 2175 条」。四组恢复后均回到 exit 0。
+
+**没做 / 没验证的（如实记）**：
+
+- README 里未绑定机制的数字（15 份规格、5 份 ADR 等）未逐条实测——本轮任务范围
+  是门点名的写点；机制覆盖面见 `check-claimed-numbers.mjs` 文件头的「没覆盖什么」。
+- `INTENTIONALLY_PROBED_FREE` 与 `PROBE_THROW_ALLOW` 两张表相对 HEAD 零新增条目
+  （逐字节 diff 复核；后者在本轮是**新出现的空表**，0 条豁免）。
+- 非 git 副本（`git archive` 解包形态）跑硬门会在 `tasks/runs` 私有路径判定上报
+  一条既有红（问 git 拿到 128 → 字面回落 → 判据看不见 `.gitignore` 的目录规则，
+  DF-115 记过的形态）；负向验证副本以移除 `tasks/runs` 空目录对齐
+  `dispatch-coverage.test.mjs` 夹具形态绕开，门本体未改。
+- 三个 gate 测试文件每条用例跑一次真实门子进程，全量套件时长从 ~46.6s 涨到
+  ~49.2s（实测 2175 条 49.2s）。共享基准副本的优化未做（保持每用例独立）。
+
+
+**背景**：DF-038 的假话在 `53d007f` 之后换了三次形状，每次都被验收或人工抓住。
+这次核对发现仍有三处（`docs/CAPABILITIES.md`、`templates/pre-write-gate.settings.json`、
+本文件 2026-11-19 条目）在写「`question-audit.mjs` 主分支硬编码只认 `AskUserQuestion`，
+只有 `ExitPlanMode` 的会话闸门数 1、审计数 0」——而 `ExitPlanMode` 分支正是同一提交
+`53d007f` 加的。也就是说，**这句纠正假话的话本身，在写下的同一提交里就成了假话**。
+
+实测（本机 2026-12-08，`node` 直接调 `scanSession()`，构建一条只含
+`tool_use: ExitPlanMode` 的记录）：
+
+```
+{ "askCalls": 1, "distinctQuestions": 1, "firstAsk": 1, "questionsKnown": 1,
+  "forms": ["exit-plan-mode"] }
+```
+
+`53d007f^` 的 `question-audit.mjs` 里 `ExitPlanMode` 出现 0 次，`53d007f` 的 diff 同时
+加入了 `import { ... isAskToolName } from './pre-write-gate.mjs'` 与该分支 —— 三处文档
+与代码在同一提交里互相矛盾。
+
+#### 修法
+
+- `docs/CAPABILITIES.md` §3.5 判据表：`question-audit.mjs` 一行改为「同两个名字，走
+  `isAskToolName()`」+ 实测数字；保留「三处实现不同、行为一致」这半边真话
+  （`measure-ask-vs-tell.mjs` 确实没 import 它，验收 2026-11-20 指出的是这一点）。
+- `templates/pre-write-gate.settings.json` 的 `_how_to_enable`：同样改为行为一致 + 实现
+  不同的准确描述，并注明旧句在 `53d007f` 之后不成立。
+- 本文件 2026-11-19 条目**不改历史正文**，在表行末尾加「2026-12-08 更正」指向上面这段。
+  CHANGELOG 是历史记录，改写旧条目等于篡改「当时我们相信什么」——那本身就是一种假话。
+
+#### README 数字订正（全部当场复算）
+
+| 位置 | 原文 | 实测 | 复算命令 |
+|---|---|---|---|
+| `README.md:526` / `README-EN.md:408` | 57 个测试文件 | **58** | `git ls-files 'scripts/*.test.mjs' \| wc -l` → 58 |
+| `README.md:525` | 170 份 `.md` | **174** | `node scripts/check-links.mjs` → 「扫描 174 份 .md」 |
+| `docs/CAPABILITIES.md:54` | 170 份 | **174** | 同上 |
+
+`README-EN.md:407` 早已写 174 —— 同一事实中文 README 与英文 README 各写一个数，漂了两轮。
+这正是 DF-109 记的形态（论据数字不可复算），不是孤立笔误。
+
+#### `install-watcher.mjs status` 退出码三档补进能力清单
+
+`scripts/install-watcher.mjs:180-197` 自 DF-070 起就是三档（`1` = 安装坏 / `2` = 存活坏 /
+`0` = 正常），而 `docs/CAPABILITIES.md:43` 仍写「已安装 / 未安装」。已补齐三档与处置差别。
+
+#### `checkClaimedNumbers`：CHECK_NAMES 30 → 31（由 gate 工作路实现，本条只同步文档侧）
+
+新的 `checkClaimedNumbers` 检查进入 `scripts/check-config.mjs` 的 `CHECK_DOMAINS` 后，
+`CHECK_NAMES` 由 30 变 31。硬门的「N 项检查」对账只认中文「N 项检查 / N 条检查」，
+**英文与「N 条结构硬门」不在它的正则里**。这不是推测，是 A/B 实测：在临时副本里把
+`CHECK_NAMES` 留在 30、只改文档，门只报两行——
+
+```
+[README.md] 第 68 行写「31 项检查」，实际 30 条（CHECK_NAMES）
+[README.md] 第 524 行写「31 项检查」，实际 30 条（CHECK_NAMES）
+```
+
+`README.md:479`、`README-EN.md:71/:359/:406` 全部**没有被抓**。所以本轮把
+
+| 文件 | 行（改前） | 原文 |
+|---|---|---|
+| `README.md` | 68 | 「30 项检查」 |
+| `README.md` | 479 | 「30 条结构硬门」 |
+| `README.md` | 524 | 「结构硬门：30 项检查」 |
+| `README-EN.md` | 71 | 「30 checks」 |
+| `README-EN.md` | 359 | 「30 structural gate checks」 |
+| `README-EN.md` | 406 | 「structural gate: 30 checks」 |
+
+六处一起改成 31，不依赖门去抓。（改后这六处与 `CHECK_NAMES` 的重合面只剩能被门抓的
+`:68` / `:524`；另外四处只能靠人记得改——这是硬门现有覆盖面的事实，不是新发现。）
+
+**注意**：本条目写时 `checkClaimedNumbers` 尚未合入（并行工作路）。31 这个数在集成后
+以 `node -e "import('./scripts/check-config.mjs').then(m=>console.log(m.CHECK_NAMES.length))"`
+的实测为准。**在那之前，这两处会红**——这是预期中的红，不是回归。
+
+**测试条数联动**：如果集成阶段落地本报告里那条 `question-audit.test.mjs` 用例，
+注册数 2135 → 2136，门会点名 7 处（`README.md` ×2、`README-EN.md` ×2、`CLAUDE.md`、
+`docs/GUIDE.md`、`.github/workflows/validate.yml`）要求同步。实测输出：
+```
+[README.md] 回归测试数写的是 2135，实跑注册 2136 条（58 个文件）；换成 linux 平台也是 2136 条 → 与平台无关，是漏改文档
+```
+（同样形态共 7 行，恰好覆盖 TALLY_SITES 的 7 个条目：`README.md` ×2、`README-EN.md` ×2、
+`CLAUDE.md`、`docs/GUIDE.md`、`.github/workflows/validate.yml`。）
+
+#### 验证
+
+改前基线（临时副本，`git archive HEAD` 解出，2026-12-08 实测）：
+`check-structure.mjs` **exit 0**，汇总行为
+`✓ 已执行的 30 条检查全部通过（3 条只跑了一部分：另有 5 处因目标不存在而未覆盖）`
+（副本里 `rules/`、`spec-adr/` 等目录不在盘上，所以不是「无跳过」的措辞）。
+
+改后（同一副本应用本轮全部文档改动）实测 `check-structure.mjs` **exit 1**，
+且**只有**上面预告的两行红 —— 没有引入任何别的违规：
+
+```
+✗ 2 项违规：
+  [README.md] 第 68 行写「31 项检查」，实际 30 条（CHECK_NAMES）—— …
+  [README.md] 第 524 行写「31 项检查」，实际 30 条（CHECK_NAMES）—— …
+```
+
+**再模拟 gate 路落地**：在同一副本的 `check-config.mjs` 的 `CHECK_DOMAINS` 里加一行
+`checkClaimedNumbers: 'universal'`、`check-structure.mjs` 的 `CHECKS` 表里加同名空实现
+（只为对齐注册表，不模拟判据本体），`CHECK_NAMES.length` = 31，再跑门：
+
+```
+✓ 已执行的 31 条检查全部通过（3 条只跑了一部分：另有 5 处因目标不存在而未覆盖）
+```
+
+exit 0。即：**本轮改的六处 31 与 gate 路的 31 是对得上的**，集成时不需要再动这些数字
+（除非 gate 路最终没合入 —— 那时要把六处改回 30）。
+
+`node scripts/check-links.mjs` → `扫描 174 份 .md，检查 150 个相对链接，0 个断链`，exit 0。
+模板 JSON 经 `JSON.parse` 校验通过（`pre-write-gate.test.mjs` 的两条模板用例读的就是它）。
+
+`question-audit.test.mjs` 拟新增用例的负向验证（在临时副本里做，测试文件本身不归本路）：
+加入用例后 75/75 绿；把 `question-audit.mjs` 的 `ExitPlanMode` 分支条件改成
+`false &&`（等价于退回旧口径）→ **恰好该用例 1 条红**（74 pass / 1 fail），
+恢复后 75/75 绿。说明这条用例不是空断言。
+
+**没做 / 没验证的**：
+
+- `question-audit.test.mjs` 缺一条专属的「只含 ExitPlanMode」用例（该文件 0 处
+  `ExitPlanMode`）；现有覆盖只在 `pre-write-gate.test.mjs` 的跨模块对账两条用例里。
+  测试文件不归本文档路，用例规格已写进交付报告，由集成阶段落地。
+- README 的 13 处「2135」写点里 6 处完全没被核对（`README.md:478/:526/:551`、
+  `README-EN.md:186/:359/:408`）—— `checkTestCount` 每个条目只 `text.match()` 首个命中。
+  它们当前值正确，但下一次加测试仍会漂，归 DF-109 的 `checkClaimedNumbers` 覆盖面。
+  本轮未逐处改动，也未扩展门的核对范围。
+- **`README.md:526` / `README-EN.md:408` 的「2135」没改**：这是有意留的 —— 如果集成阶段
+  落地上面那条新用例，这些写点要一起变 2136；先改成 2136 会在用例没落地时变假。
+  集成时以门点名的 7 处为准一次改齐（见上文「测试条数联动」）。
+
+### 2026-12-05 台账表把并列分类写成子集（DF-120）；`productRepo=false` 会静默跳过 12 条自管规矩（DF-121）
+
+#### DF-120：`observed-only` 不是 `allowed` 的子集
+
+「边界二」两张口径表里用了 `↳ 其中 `observed-only`` 这种缩进，那是**子集**的写法。
+实测是并列：
+
+```
+口径A：allowed 354 + blocked 2 + observed-only 6 = 362 = 总数
+口径B：allowed 424 + blocked 3 + observed-only 6 + allowed-user-intervened 6 = 439 = 总数
+```
+
+若 `observed-only` 真属于 `allowed`，两项相加会超过总数。实测没有。
+
+**这个错误是从旧版 README 直接继承的** —— 重写那张表时照抄了缩进，没有验算。
+教训：**改写表格时最容易继承的是排版，而排版在表达一个语义主张。**
+
+- 修法：去掉 `↳ 其中`，四个 outcome 平铺，并在表下写明加总算式让下一个人能当场验。
+- 同时补回口径 B 原先被我漏掉的 `mode` 缺失 214 行（历史记录不该悄悄少一行；
+  114 + 111 + 214 = 439 也对得上）。
+
+#### DF-121：`productRepo` 为假时，12 条最核心的自管规矩整体静默跳过
+
+这是**有意的设计**（依据 DF-046：别人项目里没有这些对象）。但副作用是：
+在本仓自己的仓库里，只要 `.untildone/checks.json` 丢了或写错，
+12 条自管规矩全部跳过，**输出只有一行小字，退出码仍是 0** ——
+与「门绿了，但它什么都没核」同源。本仓当前写了 `productRepo: true`，所以是跑的；
+这条登记的是默认值的静默失效面，不急着改。
+
+验证（2026-12-05 实测）：`check-structure.mjs` 30 条全过；
+`node --test scripts/` **2135 条（2132 pass / 0 fail / 3 skipped）**；
+`check-links.mjs` 174 份 md、150 链接、0 断链。
+
+### 2026-12-05 CHANGELOG 硬门里「hash 已记录就放行」从来没生效（DF-118）；文档测试数漏改（DF-119）
+
+本机 2026-12-05 因断电损坏重装系统（`C:` 格式化），复核时发现三件事。
+
+#### DF-118：`isRecorded` 定义了却从没被调用
+
+`checkChangelog()` 的注释写着判据有三个条件 ——「没动 CHANGELOG + 改了源码/规格 +
+**没被任何 hash 引用**」，代码只实现了前两个。`isRecorded` 与 `recorded` 在
+`scripts/check-structure.mjs` 2507–2511 行定义，全文再无引用。
+
+后果：**唯一的合法补记路径（在 CHANGELOG 里写上该提交的 hash）根本不生效**，
+补了照样红，只能新开一个改 CHANGELOG 的提交去挪边界。而「用 hash 当锚点」
+正是这条门写在注释里的设计依据。
+
+- 修法：循环里加 `if (isRecorded(h)) continue;`。
+- 新增 `scripts/changelog-recorded.test.mjs`（3 条）。**修前跑它：正向那条红、两条负向一红一绿**
+  —— 证实缺陷真实存在，不是补了个没人验的分支。
+- 修后 3/3 绿，其中第 3 条专门防「有一条记录就全放行」这种过度修正。
+- 测试环境的一个坑：最小仓库不写 `.untildone/checks.json` 的 `productRepo: true` 时，
+  门把仓库当成「别人的项目」，**changelog 这条整体跳过**，负向测试会变成假绿。
+  第一版测试就栽在这里。
+
+#### DF-119：加了 3 条测试后，6 处声明全没跟着改
+
+`checkTestCount` 报出 `README.md` / `README-EN.md` / `CLAUDE.md` / `docs/GUIDE.md` /
+`.github/workflows/validate.yml` 里 2132 应改 2135（57 → 58 个测试文件）。
+这是这道门的正常输出，记下来只是留痕。
+
+#### 复核时改掉的四处「不可复核的断言」
+
+`C:` 重装抹掉了 `%LOCALAPPDATA%/Overwatch/stop-hook/`（运行台账，gitignored，本来就不进版本库）。
+于是 README「边界二」、`docs/CAPABILITIES.md`、`docs/adr/0005-stop-hook-scope.md`、
+`docs/roadmap.md` 里那句「真实项目真实会话的真实拦截 = 0」失去了可复算性。
+**结论本身站得住**（ADR 里有手工归因：真 UUID 会话 `106aa1ae…` 的 transcript 落在
+`hook-e2e-sandboxes-PC3-proj` 下），但那个目录一并没了，本机再也核不出来。
+四处都改成「没有一条能被确认为真实拦截」并注明依据不可复算（DF-116）。
+
+同时把 README 里「439 条台账」按两种口径重写：口径 A 是仓库内可复算的 362 条，
+口径 B 是含已丢失本机台账的 439 条历史值。原先把两处合计当成「任何人都能重跑」是错的。
+
+**没有把「判不了」继续写成「没有」** —— 这是本项目最不想犯的那个错。
+
+验证（2026-12-05 实测）：`check-structure.mjs` 30 条全过；`node --test scripts/`
+**2135 条（2132 pass / 0 fail / 3 skipped）**；`check-links.mjs` 174 份 md、150 链接、0 断链。
+
+### 2026-11-30 README 进度同步到 2026-11-30，数字全部重测（`3de50a3`）
+
+按规范库 `PROJECT-RULES.md` §9.2 的七区块骨架同步两份 README，数字逐项重测。
+
+**收工台账口径改了**（中英同步）。旧口径把 `action:"block"`（请求要拦）与
+`outcome:"blocked"`（真拦住）混在一起数，得到 8；现在只数后者 —— 3 条，
+且真实项目真实会话的真实拦截仍是 0。README 里附了可复算命令。
+
+**`needs` 覆盖**（中英同步）：16 个 job 里 2 个 → 7 个 job 里 3 个带 `needs`（2026-11-30 实测），
+并注明「分母随本机 job 数变，不是产品常量」——防止下次又被当成固定值引用。
+
+**`verify-claims` 五档**（英文版）：192 条断言 / 80.7% UNCHECKABLE →
+21 条可核对断言 / 56 个 transcript / SUPPORTED 52.4%。保留旧数字并说明
+「形状相同、计数不同」不是矛盾，是不同语料。
+
+**规模表**：补上 62 脚本 / 57 测试文件 / 2132 测试 / 30 硬门 / 13 角色 / 15 规格 / 5 ADR。
+
+**模块表补 6 行**（这几轮新增但 README 没记）：交付裁决 / 四元组检查 / 五个走量指标 /
+判活端点 / 单例守卫，以及两条如实的「没做」：论据数字可复算的门（DF-109）、GUI/安装包/Release。
+
+验证（2026-11-30 实测）：`check-structure.mjs` 30 条全过；`node --test scripts/` 2132 条
+（2130 pass / 0 fail）；`check-links.mjs` 174 份 md、149 链接、0 断链。
+
+**本条目补记时发现的账本错误**：README 同一行既写「共 120 条 finding」又写「89 fixed + 17 open」，
+两数对不上；台账实测 **115** 条（89 fixed / 17 open / 5 wontfix / 3 partially fixed / 1 triaged）。
+已改为 115 并附复算命令。硬门不核这一处，所以它一直没被抓住 ——
+这正是 DF-109 记的形态（论据数字不可复算），不是孤立笔误。
+
+### 2026-11-29 判活见证写不出来时不再静默；私有路径判据改成问 git（DF-107 / DF-115）
+
+### DF-107：`proc.json` 写失败是静默的，而判活**全部**押在它上面
+
+`writeProcWitness` 写失败时只 `return { ok:false, ... }`，而**两个调用点都丢弃返回值**。
+实测（把 `proc.json` 做成目录）：`runTick({dryRun:true})` 返回 `errors: 0`，
+日志 5 行里 0 行提 proc，而 `proc.json` 仍是目录。
+
+风险在于 DF-092 之后判活的**唯一入口**就是它里面的 nonce/endpoint。
+它写不出来时，`--health` 会拿一份过期或缺失的见证做判定 —— 正是 DF-028 要消灭的形态。
+
+- `claimOwnership` 现在返回 `{ proc, ownerWriteError }`；`runTick` 消费它，
+  写失败时记 ERROR 并进 `summary.errors`（**不打断这一轮** —— 见证是判活的依据，
+  不是这一轮要不要发通知的依据）。
+- 新增 `readProcWitnessDetailed()`，把「不存在 / 读不出 / 坏掉」分开：
+  `readProcWitness` 把它们全折成 `null`，于是 `--health` 对「文件在但被占用读不出」
+  也说「没有进程见证（proc.json 缺失）」—— 指错了方向，处置该是查占用而不是重启。
+- 测试 3 条，负向验证三处回退 → 三条全红。
+
+### DF-115：私有路径判据问错了问题
+
+硬门报 `[tasks/runs] 私有路径未在 .gitignore 中排除`，但 git 自己的答案是分裂的：
+```
+git check-ignore -q tasks/runs               → 退出 1（不忽略）
+git check-ignore -q tasks/runs/deep/x.json   → 退出 0（忽略）
+```
+目录名本身不算被忽略，但里面**任何东西**都进不了仓库 —— 而「私有路径」这条规矩的
+目的正是后者。旧判据 `isGitignored` 只做字面/前缀匹配，问的是前者。
+
+`.gitignore` 不能改成 `tasks/runs/`：那会排除目录本身，`!tasks/runs/.gitkeep`
+就救不回来（gitignore(5) 的硬限制，本仓注释里已有实测记录）。**规则是对的，判据太窄。**
+
+修法：探针目录内的真实子路径（`<dir>/.probe`）去问 `git check-ignore`。
+
+**一个中途的错误**：第一版我加了 `tasks/runs/` 规则想让目录本身被忽略，结果
+`.gitkeep` 也变成被忽略、反而加不进去 —— 正是原注释警告的陷阱，我自己踩了一遍。
+
+附带：补上 `tasks/runs/.gitkeep`（`.gitignore` 早写了 `!tasks/runs/.gitkeep` 承诺它，
+但文件一直不存在）；删掉 `tasks/runs/ow-entry-sym-*` 两个符号链接测试残留
+（其中一个含悬空链接 `scripts-link -> /d/Projects/Overwatch/scripts`）。
+
+---
+
+CI run 46246299891 有 4 条红。**没有一条是「CI 环境特殊」** ——
+四条都是夹具把本机状态当成了判据的一部分，或判据测不出它声称的属性。
+
+### DF-111：三条 `DF-076` 测试依赖本机 `~/.claude/projects`
+
+它们只设了 `OVERWATCH_STATE_DIR`，**没设 `CLAUDE_PROJECTS_DIR`**，于是 `doctor` 的
+`transcripts` 那一项仍去读本机真实目录。CI runner 上没有它 → 那项判「根不存在」→
+总结行前缀变成另一句，而这三条测的是 **watcher**，与有没有会话记录毫无关系。
+一台新装的开发机同样会红。
+
+修法：每条注入一个空的 projects 根。验证用 `HOME=<空目录>` 模拟 CI，
+是确定性的，不靠 CI 碰运气。
+
+### DF-112：那条性能测试从设计上就测不出复杂度
+
+三步，每步都推翻上一步：
+
+1. 先以为是 CI 噪声 → 改成 5 轮中位数 + 阈值 6→12。
+2. **负向验证时发现注入 O(n²) 后测试照样绿**，继续查以为找到引号外的真 O(n²)。
+3. **再量一次又否掉了**：真 O(n²) 与线性在 32 倍长度下的比值是 **8.2 vs 11.9** ——
+   V8 的 rope 优化让墙钟无法区分两者。所以无论阈值取 6 还是 12，
+   它测的都是「这次 GC 有没有撞上」。
+
+一个测不出目标属性的测试比没有测试更坏：它提供「已覆盖」的错觉。
+改成**确定性的语义属性** —— 引号内同一逻辑内容、不同 padding 必须得到同一签名
+（200 与 6400 字符 → 都是 `81baba1b8c65`），无时间无阈值，900ms → 12ms。
+负向验证：去掉长串替换 → 立刻红（16ms）。
+
+### DF-113：`.gitattributes` 这类**无扩展名**的文件从来没被绝对路径判据扫过
+
+判据是 `['.md','.mjs','.js','.json','.yml','.yaml','.txt'].includes(extname(f))`，
+而 `extname('.gitattributes')` 返回**空字符串** —— 整类隐形。
+实测代价：有人往它的注释里写了一句本机绝对路径，硬门全程绿，直到手工 `grep` 才发现。
+
+这不是「漏一个文件名」，是**筛选维度缺了一个**：按扩展名筛，无扩展名文件就整类不见。
+修法：抽出 `isScannable()`，把「无扩展名但会随仓库发出去」的文件单独列一份
+（`.gitattributes` / `.gitignore` / `.editorconfig` / `.npmignore`）。
+
+负向验证：把路径写回 `.gitattributes` → 硬门红且点名该文件第 36 行。
+**修复过程中它立刻抓到了我自己刚写进 `check-structure.mjs` 注释的同一个路径** ——
+判据生效的最直接证据。
+
+### DF-114：`DF-076` 那条「watcher 不健康」测试断言「必定说不健康」，而它依赖的启动器产物被 gitignore
+
+`watcherUnhealthy` 要求 `launcherPresent === true`，而启动器位置固定为
+`scripts/install/start-watch.vbs` —— 那是**生成产物，`.gitignore` 明确忽略**
+（真源是 `.vbs.template`）。于是本机跑过安装器就绿、CI checkout 必然红。
+那条断言实际依赖的是「我本机跑过一次安装器」。
+
+修法**不是放松判据**，是让它覆盖两种真实状态：装了 → 必须说「没在工作」且绝不许
+同句说「前提齐了」；没装（合法状态）→ 不许下「没在工作」这个结论，但必须交代那一项。
+验证在**两种环境**各跑一遍（`mv` 走产物模拟 CI checkout），都 4/4 绿。
+
+**一个中途的错误也记下**：第一版我写成 `assert.ok(saysUnhealthy || saysChecked)` ——
+那是真的放松了判据，两种状态都只要求「说了点什么」。发现后改成按环境分支，
+每个分支的断言都比原来更具体。
+
+---
+
+### 2026-11-25 多 Agent 审计：修掉我自己引入的「永久判绿」，并推翻本轮 11 条修法设计（DF-106 / DF-107 / DF-108 / DF-109）
+
+用 Workflow 编排了 6 个分诊视角 + 3 个根因角度 + 29 个独立反驳者（43 个 Agent）。
+其中 5 个撞到上下文上限卡死，已停止并保留 38 份结果。
+
+### 修了什么（DF-106，**我自己 DF-102 引入的退化**）
+
+`runTick` 在 tick 开头写 `tickStartedAt`，只在 tick 成功跑完后被 `saveState` 覆盖 ——
+于是「开始一轮 → 写标记 → 崩」留下的现场是「心跳 N 小时前 + 标记刚刚」，
+而 `healthCheck` 对这个标记**没有年龄上限**。实测（心跳 3 小时前 + 标记 1 秒前）：
+
+```
+healthy = true  <- 进程已死 3 小时
+判定：「正在跑一轮，已经 1 秒」，处置「什么都别做」
+```
+
+**它比原缺陷更坏**：DF-102 之前至少 exit 1 且说「卡住了」。而且它正好短路了
+DF-054 的检测手段 —— DF-054 的死法就是「死在 tick 里」（SIGABRT 在 scanAll 上），
+那正是唯一会留下 `tickStartedAt` 的现场。
+
+修法两处，缺一不可：`TICK_STALE_MS = 15 * MINUTE` 给标记加年龄上限
+（本机长 tick 实测 200 秒，15 分钟是它的 4.5 倍）；tick 成功后
+`delete state.tickStartedAt`。测试 3 条，负向验证已执行。
+
+### 没修什么（以及为什么）
+
+**本轮 13 条 open finding 里，「修法」列 11/11 被独立反驳者推翻。** 三个最贵的：
+
+- **DF-055**：我的修法（透传 `truncated` 让判据从 `NO_EVIDENCE` 变 `UNKNOWN`）
+  在**真实语料**上让 3 条本该 block 的变成 allow。反驳者在 70 份 >8MB 截断会话里
+  用「整文件全读」当 ground truth 逐一对照 —— 那 3 条不是「判不了」，是**真没有证据**。
+  我的修法把「判错了措辞」改成了「判漏了违规」。
+- **DF-054**：我的修法（全局 `uncaughtException` + VBS 重启）与 DF-102 的
+  `tickStartedAt` 组合会造出**永久判绿的崩溃循环** —— 这个反驳直接催生了上面那条
+  真实存在于 HEAD 的 DF-106。
+- **DF-026 / DF-071**：我引用的「负向验证会变红」全是假的。DF-026 反驳者实测
+  「默认预算 10 轮 RED 0/10、6 进程并发 6/6 GREEN」；DF-071 反驳者指出
+  `askedDue` 挂在 `PROBE_INTERVAL = 5 * MINUTE` 里，**我用的「15 秒」这个数不存在**，
+  于是「连跑 5 个 tick 断言尝试次数 < 5」两态都是 1 —— 典型的 DF-096 式假绿。
+
+### 三条结论
+
+- **DF-108**：修法 11/11 被推翻、真实性 8 条被确认。证明对抗验证不是形式主义：
+  只派执行 Agent 的话，上面三个修法都会带「已修好」的标签进仓库，
+  其中两个会让判据从「判得准」变成「判得错」。
+- **DF-107**（open）：判活全部依据 `proc.json`，而写它的那条路失败是静默的
+  （`writeProcWitness` 返回 `{ok:false}`，两个调用点都丢弃返回值）。实测把 proc.json
+  做成目录 → `runTick` 返回 `errors: 0`、日志 0 行提 proc。**优先级高于其余 open**。
+- **DF-109**（open）：下一个改动轮该做的不是「逐条修 finding」，而是让台账里的
+  **论据数字可复算**。「论据数字不可复算」这个形态重复了 4 次
+  （DF-034 / DF-038 / DF-052 + README 的 needs 计数），每次都是事后人工发现，
+  没有一次被门抓住。而 `checkTestCount` / `checkDispatchCoverage` 证明这条路可行 ——
+  只是覆盖面太窄。
+
+- 回归：2126 → **2129** 条（+3）；硬门 30 条不变。
+
+---
+
+
+### 2026-11-25 `doctor` 把「没时间数」编码成「0 份」；英文 README 从未被对过账；只读角色的写权限边界从「一句禁令」改成「点名路径」（DF-098 / DF-103 / DF-104）
+
+三件事，同一类形态：**判据说出了它没有资格说的话**。
+
+- **DF-104**：`overwatch.test.mjs` 的「有根且有 transcript」长期偶发变红，
+  此前按 DF-026 记成「并发下偶发」。拿到失败输出才发现根因不是负载：
+  `checkTranscripts` 里 `if (Date.now() > sliceEnd) break` 放在读目录**之前**，
+  机器被压满时首个目录都没读就 break → 报告 `1 个（未完）项目 · 0 份 .jsonl`。
+  「0 份」是一个断言（这台机器没有会话记录，该去装 Claude Code），
+  而实际情况是「我不知道有几份」。判据改成 `if (files > 0 && ...)` ——
+  一个都没数到就不许停。
+  负向验证是**确定性**的：同样两个 `.jsonl`、同样 `--budget 1`，
+  旧判据输出 `0 份`，修复后输出 `2 份`。新增测试 `DF-104` 用 `--budget 1` 复现，
+  不靠「机器忙的时候偶尔红」—— 那种测试只会被 skip 掉。
+  （DF-026 里「两条 overwatch 测试偶发红」的其中一条至此有了根因。）
+- **DF-103**：`README-EN.md` 不在任何数字对账里。中文 README 已到 2117 时它停在
+  **1792**，徽章、硬门条数（23 vs 30）、生产脚本（54 vs 62）、测试文件（43 vs 57）、
+  角色数（12 vs 13）全部滞后。`TALLY_SITES` 增加英文版两处（徽章 + 正文，`required: false`），
+  六处数字改正。负向验证：把徽章改回 1792 → 硬门红。
+  没有把 README-EN 加进 `EXEC_CLAIM_DOCS` —— 它唯一的「测试全绿」在代码块里，
+  `executionClaims` 本来就跳过围栏；**不为对称而加一个没有对象的检查**。
+- **DF-098**：5 个 `readonly: true` 的角色仍持有 `Write`。这一轮找到真正的形态 ——
+  **这个缺口是被一句不存在的担保放行的**：硬门文案原本写着「Write 仅限写报告，
+  且须靠外壳检查兜住」，而那个外壳检查不存在（`pre-write-gate.mjs` 管的是
+  「第一次写之前读过项目没有」，它连角色都不认识）。
+  第二个问题：放行正则把**禁令**当成了**授权** ——
+  「不得修改被验收的文件」是一句禁令，而它足以让 `oversight-acceptor` 拿到 `Write`。
+  拿禁令换权限 = 可以写任何地方，只要别写被验的那个。
+  现在要求正文**点名一个具体的 `.md` 路径**且含授权动词。
+  `oversight-acceptor.md` 补上 `tasks/runs/<run-id>/acceptor.md`。
+  负向验证两条：删掉那句 → 只有 acceptor 红（另三个本来就点明了路径）；
+  造一个「报告路径见下 / 不得修改任何文件」的角色 → 红。
+  **未解决的部分如实记下**：判据核的是定义文字，不是运行时行为；
+  真正收窄需要 hook 知道「我是哪个角色」，宿主管前不提供。
+- 回归：2125 → **2126** 条（+1，DF-104）；硬门 30 条不变。
+
+---
+
+### 2026-11-25 同一个状态目录只许一个守护进程，被拒时 exit 4（DF-101）
+
+2026-11-25 实测：本机同时跑着 **9 个 `watch.mjs`**，全部写同一份 `state.json`。
+`watch.log` 每分钟 **4–10 条 tick**（`tick=15000ms` 只该有 4 条）；`owner.json` 与
+`proc.json` 被不同进程互相覆盖（查到的瞬间两份分别写着 PID 50844 与 PID 49984），
+于是 `--health` 指着一个**不是守护进程**的 PID 做判活；`state.notified` 是读-改-写，
+两个进程同时跑会互相吞掉对方的通知记录。
+
+原来的处理是 `log.warn` 一句然后**两份都继续跑**。按本仓自己的规矩这不合格：
+一行没人看的日志等于静默失效。
+
+- `scripts/watch.mjs` 新增 `checkSingleton(stateDir)`，在 `startWatch` **最前面**
+  （建判活端点之前、第一轮 tick 之前）调用。判据**只有肯定证据才拦**：
+  | 探针结果 | 处置 |
+  |---|---|
+  | `beat` 且 nonce/pid 与见证一致 | **拒绝启动，exit 4** |
+  | `not-found` / `refused` / `closed` | 放行（该接手） |
+  | `timeout` / `eperm` / `parse-failed` / `error`（判不了） | 放行，只 warn |
+  | 旧版见证没有端点（只剩 PID） | 放行，只 warn |
+  | 见证里的 PID 就是自己 | 放行（`--once` 先 claim 时不许自锁） |
+- **「判不了」也放行**，与 `--health` 那条路的口径**刻意相反**：健康检查要
+  「宁可说不知道」，这条要「宁可多跑一个，也不让监控整个停掉」。一个被误判的
+  `timeout` 如果拦住启动，用户得到一台没有任何监控的机器，屏幕上还写着「已经有一个在跑」。
+- **拒绝而不是接管**：接管会让「哪个进程在管事」变成运行时协商的结果，
+  两个进程都以为自己活着时最难查。拒绝把它变成一个当场可见的事实。
+- 退出码 **4**（不是 0）：0 会让 `install-watcher install`、开机自启、用户手敲
+  把「什么都没启动」当成成功。
+- **位置是被端到端测试逼出来的**：第一版放进 `runTick`，第二个实例会
+  ① 先建好自己的判活端点 ② 每 15 秒被拒一次、**永不退出**（实测 `timeout 40`
+  杀掉，exit=124）。移到 `startWatch` 最前面后：`exit=4`、5.2 秒返回、无端点日志。
+- 测试 8 条（7 条判据 + 1 条接线）。接线那条钉的是**位置**：守卫必须在
+  `startLivenessServer` 之前，且全文件只许出现一次。
+- 负向验证两条：`checkSingleton` 恒放行 → 拒绝那条转红；在 `runTick` 里多插一份
+  → 接线测试转红。端到端三场景（起第一个 / 第二个 exit 4 / 杀掉再起放行）全部通过。
+- `docs/CAPABILITIES.md` 增加守护进程启动那一行，写明 exit 4 与「判不了时放行」。
+- 回归：2117 → **2125** 条（+8）；硬门 30 条不变。
+
+---
+
+### 2026-11-25 长 tick 期间不再谎报「卡住了」；asked 扫描耗时终于进了日志（DF-102）
+
+一轮 tick 跑 200 秒时（本机实测：首轮扫全量语料 20:55:42 → 20:59:02），`--health`
+报「进程还在…但心跳已停 —— 它卡住了，重启前先看日志」。**处置方向是反的**：
+那一轮正好好地在推进，用户该做的事是「等」，而这句话让他去翻日志、准备重启。
+
+要害不是阈值太小，是**结论没有用上已有的证据**：它同时采到「判活端点在应答第 2
+次 beat」（asked 扫描在子进程里跑，事件循环是通的），却只看心跳一件事实。
+这与 `DF-099`（`startDiff = Infinity`）同一形态：证据采对了，判决那一步没重新想。
+
+- `scripts/watch.mjs`
+  - `runTick` 开头写 `tickStartedAt`（tick **开始**，不是每层开始时 —— 它要回答的是
+    「这个进程现在有没有在推进一轮」，粒度到轮就够）。
+  - `healthCheck` 新增 `running` 层，判据是**时间先后**：`tickStartedAt` 晚于该层
+    最后一次推进 → 这一轮正在补它。返回值新增 `inTick` / `tickAgeMs`。
+  - `formatHealth` 用 `…`（不是 `✗`）标记进行中，结论「正在跑一轮，已经 X」，
+    处置「什么都别做，等它跑完」。
+  - `fmtAge` 补了秒级分支：原来 200 秒会被印成「3 分钟」，而进行中要的是「跑了多久」。
+  - tick 日志行补 `asked=…ms`：`askedMs` 早就算出来了却没拼进去，于是一个 200 秒的
+    tick 在日志里只显示 `jobs=7ms probe=232ms`。
+- **不用「把上限调大」**：那会把真的卡死一起放过 —— 一个卡死 3 小时的进程同样满足
+  「没超过大上限」。要区分的是「在推进」与「没推进」，不是「多久」。
+- 测试 4 条（`watch.test.mjs` 的 `DF-102：…`）。其中两条是**反向防护**：
+  「标记与心跳同龄 = 那一轮死了，不许免责」「标记早于心跳 = 残留，不许认」。
+  负向验证已执行：把 `running` 恒置 false → 两条正向测试转红。
+- 回归：2113 → **2117** 条（+4）；硬门 30 条不变。
+
+---
+
+### 2026-11-24 判活不再 spawn：命名管道 + nonce 替掉必超时的 powershell 探针（DF-091 / DF-092）
+
+`DF-028` 的进程判活在生产路径上**从未工作过**。这一轮把它的实现换掉，并修掉它
+把原因说错的那句话。上游背景（为什么必须换）见 `tasks/dev-findings.md` 的 `DF-092`。
+
+### 1. 根因：不是 powershell 慢，是这台机器上任何 spawn 都慢
+
+`probeStartTimeOf()` 用 `spawnSync('powershell', …Get-Process…StartTime, timeout: 5000)`。
+本机实测：
+
+```
+探针耗时                        5–24 秒（注释里 355–390ms 是另一个环境下的旧数）
+结果                            每次都撞满 5000ms → stdout 空 → NaN → null → 判 unknown
+附带                           22 个 powershell 进程 / 9 小时 / 约 1.7GB，每个 CPU 8–9 秒
+where /q node（什么都不干）      2957ms
+os.getPriority()                 10 = BelowNormal（Process Lasso 压的）
+A/B：BelowNormal 13759ms → NORMAL 2804ms（NORMAL 仍 2.8–6.3 秒，仍超时）
+```
+
+所以「缩短超时」「换更轻的命令」都不是修法：**判活这条路必须不 spawn**。
+
+### 2. 新实现：`scripts/proc-liveness.mjs`（命名管道 + nonce）
+
+- 守护进程启动时生成随机 `nonce`（12 字节 → 24 hex），建判活端点：
+  Windows `\\.\pipe\untildone-<nonce>`；POSIX `<stateDir>/liveness-<nonce>.sock`。
+  nonce / endpoint / pid / startedAt 一起写进 `proc.json`（**version 2**）。
+- **判活 = 连上端点 且读到一个 beat**。只判「连上」不够：实测主线程冻结时 OS 仍
+  接受连接（管道对象由内核持有），那会把 DF-023 那类「进程在、实际没在跑」判成健康。
+- 读 beat 的超时是新参数 `BEAT_TIMEOUT_MS = 800`（**毫秒级**，不是秒级）。
+- 实测：活着 首帧 13–35ms / 后续 1–4ms；已关闭 1–7ms；连得上但不应答 按注入超时返回。
+- **PID 复用免疫**：判据从「时间容差」升级为「**端点归属**」——PID 被复用则新进程用
+  它自己的 nonce，旧端点名不存在，连不上，**与时间无关，没有 2 秒窗口可钻**。
+  时间容差降级为第二道交叉核对（帧里回带 pid / startedAt / nonce，任何一道不符 → `reused`）。
+- **三态保留**：`alive: true / false / null` 一条没少；新增 `unresponsive`
+  （端点连得上但读不到 beat）与 `reused`、`gone`、`unknown`、`unverified` 各自独立。
+
+### 3. 为什么判活必须异步（这条是被实测否掉的设计）
+
+第一版想用同步 `fs.openSync` + `fs.readSync` 读管道（`judgeProcess` 原本是同步的）。
+实测：服务器会回 beat 时 3–7ms；**服务器不回时 `readSync` 永久阻塞**（20 秒未返回，
+加 `O_NONBLOCK` 无效 —— Node 在 Windows 管道路径上不支持它）。那比原来的 5 秒超时
+**更坏**，它会把 `--health` 整个挂死。所以 `probeLiveness` / `judgeProcess` /
+`healthCheck` 全部改成 Promise，三处调用方（`--health` / `--inbox` / TUI 的
+`readHostFacts` 与纯文本路径）已同步改。
+
+### 4. DF-091：失败原因诚实化（旧文案把人送到错方向）
+
+改前所有探针失败都说「无权限 / 命令不可用」，而真实原因 **100% 是超时**。
+现在 `PROBE_STATES` 把四种原因分开（`not-found` / `refused` / `timeout` / `eperm` /
+`parse-failed` / `closed` / `error`），每个有自己的文案（`probeFailureReason()`）：
+超时 → `unresponsive`（进程可能在，主循环没响应）；端点不存在 → `gone`；
+权限 → `unknown`（判不了，**不许说成死了**）。
+
+### 5. 负向证据（全部真跑）
+
+- 把 `probeLiveness` 改成永远返回 `{state:'timeout'}`：
+  `proc-liveness.test.mjs` **5 条红**；而 `watch.test.mjs` 的 DF-028 组 **12 条仍全绿**
+  （AC-4：逻辑与环境解耦 —— 那 12 条注入假 `probe`，只验分支）。
+- 端点关掉但 PID 在、nonce 不匹配但时间完全一致：两条负向用例都会红 ——
+  它们钉住「**没有任何一条分支仅凭 PID 存在就返回 `alive: true`**」。
+- 生产实测（真守护进程 + 心跳写旧 4 天）：`--health` 输出
+  `✗ proc   进程还在（PID 17860，…，判活端点应答了第 1 次 beat），但心跳已停 —— 它卡住了`，
+  退出码 1，墙钟落回秒级（此前该路径必 `unknown` 且累计 5 秒以上探针开销）。
+
+### 6. 一个必须报的自我否定：第一版超时（800ms）会造出假告警（DF-094）
+
+第一版把 beat 超时定成 800ms，注释理由是「一次 tick 的同步段在 300ms 以内，三倍余量」。
+**那个 300ms 是估的，我没量过。** 实测 91 次真实 tick 的同步段：
+
+```
+p50     约   15ms
+次大   1059 / 1128ms
+最大   2001ms       （probe=1992ms，一次 L-mid 扫了两个项目）
+```
+
+用真守护进程连探 60 次，**1 次**落在 `unresponsive`（报「进程卡住了」），而它一切正常。
+改成 **3000ms**（下界 = 实测最大值 × 1.5，仍远在 10 秒上限内）。
+详见 `tasks/dev-findings.md` DF-094 —— 它是「用一个没量过的数当判据」的实例，
+而且发生在我同一次改动里。
+
+### 7. `--health` 有界（AC-3 / 任务 C）：doctor 不再为一句 2ms 的问题 spawn 一整个 node
+
+`doctor` 的 `watcher` 那一项实测 **3451ms**，而它问的问题（`healthCheck`）只要 **2ms**。
+1000ms 的硬预算里永远超支，所以 spec 那句「1000ms 是硬约束」一直是假话。
+
+根因是**一条入口守卫写错**（DF-095）：`watch.mjs` 的「我是不是被直接执行」判据是
+`/watch\.mjs$/`，而 `overwatch.mjs` 以 `watch.mjs` 结尾 → import 会当场启动守护进程。
+当年的处置是「那就 spawn 吧」，还写进了 spec §5.1 当架构约束
+（「**不能不 spawn**」）。那是把**一个实现细节的副作用写成了架构要求**。
+
+修法：守卫换成与 `render-plan.mjs` / `launch.mjs` 同一份 realpath 比较；
+`doctor` 改成进程内 `import('./watch.mjs')` 调 `healthCheck()`。
+
+| | 改前 | 改后 |
+|---|---|---|
+| doctor 的 watcher 项 | 3451ms | **34ms** |
+| doctor 的 workMs | 4345ms | **762ms** |
+| `WATCHER_COST_MS` | 420 | **120** |
+
+**顺带抓出一条假绿（DF-096）**：那条标着 `★` 的 `doctor 不会变成 watch` 测试
+**从来没有牙齿**。把守卫改坏之后它仍然 pass —— 两个前置条件都没满足：
+① 默认预算 1000ms 下 `watcher` 项被整个跳过；② `checkWatcherLive` 在「没有 state.json」
+时提前 return，而 import 在它之后（临时目录里当然没有 state.json）。
+现在夹具补上 `state.json`、预算给 30000，并加一条前置断言（watcher 那一行必须出现且
+不是「预算内没时间跑」）。改坏守卫 → 该条红，原话
+`Error: 入口超时或被信号终止（signal=SIGTERM error=spawnSync … ETIMEDOUT）`。
+
+`docs/spec/2026-11-14-entry-point.md` §5.1 / §5.2 同步改写：原来的「必须 spawn」
+改成「曾经必须，2026-11-24 修掉了根因」。
+
+### 8. 判活修好后，同一种假告警从另一个原因冒回来（DF-097）
+
+修好探针之后做验收（对真守护进程连探 90 秒），`--health` 报
+`3000ms 内没有读出 beat — 进程可能还在，但它的主循环没有响应`。
+**这次它是对的。** 实测：
+
+```
+scanAll() 单次           72306ms / 70039ms     （本机 1.3 GB transcript，同步读）
+守护进程 tick 间隔 top2  103000ms / 97000ms    （正常 15000ms）
+```
+
+`asked` 层每 5 分钟把事件循环占住 70–100 秒 —— 这段时间里 L-fast（15 秒一次）的
+job 探测被整段跳过，即 DF-023 那类「进程在、没在跑」每 5 分钟复发一次。
+**旧探针从未报过它**：旧探针自己就超时、永远是 `unknown`，把这件事掩盖了。
+判活换成管道之后，它第一次有能力看见这个既有缺陷。
+
+修法：`scanAll()` 挪进**子进程**（`runAskedScanInChild()` 跑 `asked.mjs --json`），
+判据一字未动；给 `asked.mjs` 的 CLI 加三个注入点（`--projects-root` / `--sessions-root` /
+`--now`），让子进程扫同一个语料、用同一个时钟；`--no-save` 避免与守护进程竞争写历史。
+
+实测（改后）：tick 间隔 top5 = **17 / 16 / 16 / 16 / 16 秒**；150 秒内连探 **630 次，
+0 次非 beat，最大延迟 995ms**。子进程失败时返回 `{__failed}` 而不是空数组
+（空数组会把「读不到」说成「没有人在问」，还会推进 `lastAskedScanAt`）。
+
+### 9. 锐评抓到的退化（DF-099）：我把「判不了」编码成了「证伪」
+
+`judgeProcess()` 的 beat 分支原本写 `startDiff = … : Infinity`，而
+`Infinity > toleranceMs` 恒为 true —— **只要见证里的 `startedAt` 不可解析，
+一个正在应答 beat 的活进程就被判 `alive:false / reused`**，处置从「先看日志」
+变成「直接重启」。更刺眼的是**消息生成处**特意加了 `startDiff !== Infinity`
+来避免打印 Infinity，却在**判决**上漏了同一个判断：守住了消息，没守住结论。
+
+修法：时间判不了 → 这一道核对**弃权**，交给 nonce / pid 两道
+（nonce 是每个进程现生成的随机串，本就足够强）。两条测试一起钉住
+「弃权 ≠ 放行」：缺 `startedAt` 不判 reused；时间可判且差太多时**仍然**判 reused。
+
+这是我在同一轮里犯的第二种同型错误：DF-094 是拿没量过的数当判据，
+这条是把「判不了」编码成「证伪」。两条都是被别人量出来 / 看出来，不是我自己发现的。
+
+### 10. 测试与文档
+
+- 新增 `scripts/proc-liveness.test.mjs`（14 条，全部用真端点）：帧协议、nonce 唯一性、
+  `not-found` 必须比超时快、**「接受连接但永不写出」必须按注入超时返回**（同步读做不到那条）、
+  close 之后端点必须真的不可连、两张枚举表必须一一对应。
+- `watch.test.mjs` 的 DF-028 组：`healthCheck` 调用加 `await`，**断言一条未改**；
+  新增 DF-091 / DF-092 负向 5 条；新增跨进程哨兵一条（真起守护进程 + 另一目录跑 `--health`）。
+- 硬门 `check-structure.mjs`：登记 `proc-liveness.mjs` 的 11 个导出（6 个进 `PROBE_ARGS`
+  真调用、2 个有副作用进 `INTENTIONALLY_PROBED_FREE`、常量与冻结表按数据登记）。
+- 测试数 2093 → **2111**（四份文档同步；57 个测试文件）。
+
+---
+
+### 2026-11-24 门在认证一句假话（DF-090）：测试不再吃真探针、文档不再断言执行结果
+
+三个互相独立的目标，共同点都是「判据在证明一件它其实证明不了的事」。
+
+### 1. `DF-028` 组 12 条测试：真探针 → 注入假探针（AC-4）
+
+**改前实测**（`node --test --test-name-pattern="DF-028" scripts/watch.test.mjs`）：
+12 条里 5 条红，单条 5.6–6.9 秒，整组 50+ 秒。红的原因是探针超时，不是被测逻辑。
+**改后**：12 条全绿，整组 2.2–4.3 秒（三次实测 2155 / 2864 / 4321ms，
+其中测试**自身**耗时合计 218–331ms），断言一条未改。
+
+- 5 条改为注入 `probe`（DF-092 之后「判活证据」的唯一来源），不注入判据本体：
+  分支逻辑、nonce / pid / started 三道核对、文案全部照测，只替换「怎么连上端点」。
+- 负向证据（AC-4 的否决条件）：把 `probeLiveness` 改成永远返回 `{state:'timeout'}`，
+  **12 条仍然全绿**（实测 `ℹ pass 12`）。这条证明它们测的是逻辑，不是环境。
+- 没有把「起真端点、真连」写在这 5 条里 —— 那样更快也更真，但它**测的是探针**：
+  同样的负向（改坏 `probeLiveness`）会让 5 条变红，违反 AC-4。真端点覆盖搬去哨兵。
+
+### 2. 新增真探针哨兵（AC-5）：探针坏了必须显式红，不许 skip
+
+上面那 12 条注入假探针之后，**探针实现在测试里零覆盖**。补两条：
+
+- `DF-090 哨兵：真探针连真端点必须读到 beat` —— 起真监听端点，用真 `probeLiveness`
+  连、读帧；失败时显式 fail 并写「这就是探针超时/不可用」。
+- `DF-090 哨兵：端点关掉之后真探针必须报 not-found` —— 阻断「连上就算活着」的退路。
+- 跨进程端到端（`DF-092 哨兵`）由并发 Agent 提供：真起一个守护进程 + 在另一个目录跑
+  `--health`，验 AC-1 的「10 秒内、结论不是判不了」。
+
+**负向证据**：把 `probeLiveness` 改坏 → 两条哨兵**都变红**，报错原话
+「真探针没能从真端点读到 beat（state=timeout，0ms）。这就是「探针超时/不可用」」。
+**无 `skip`**：探针坏了与「这条今天没用」在报告里必须不同形。
+
+### 3. 硬门不再认证「执行结果」（AC-7）：删掉断言，而不是加一条跑不动全量测试的检查
+
+**现场**：`docs/GUIDE.md:512` 写「56 个测试文件，2080 项全绿（2078 条 pass、2 条按平台 skip）」，
+而 2026-11-24 实测 `node --test scripts/` = **2071 pass / 7 fail / 2 skip**。
+这句话是假的，而 `checkTestCount()` 给它盖了绿章 —— 它**只核总条数，从不跑一条用例**。
+更糟的是那处取数正则原本是 `(\d+)\s*项全绿`：**想通过硬门，文档里就必须出现「全绿」二字**。
+门不只在盖章，它是这句话的作者。
+
+**评估过的三条路**（都写进 `checkNoExecutionClaims()` 的头注释）：
+1. 硬门跑全量测试 —— 实测 258 秒，且本门会被 `dispatch-coverage.test.mjs` 在副本里跑多次；
+   并发下那 7 条 flaky 用例会让门随机变红（DF-026）。
+2. 硬门跑一个粗筛子集 —— 仍要几十秒，且会造出新的假话「粗筛全绿所以全量全绿」。
+3. CI 跑、硬门核「与最近一次 CI 结果一致」 —— 需要把结果写回仓库，那份文件在本地永远旧；
+   「本地门绿」变成「上次 CI 时是对的」，是一条**看不见它坏**的判据。
+
+**选的第四条**：让文档不再声称它核不了的事。这不是降低标准，是把断言强度收回到
+证据能支撑的位置 ——「2082 条已注册」可核（import 数一遍），保留；「2078 条 pass」核不了，
+删掉；「全绿」是前一句的推论，随之删掉。
+
+- `TALLY_SITES` 里 GUIDE 那行的取数正则改成 `(\d+)\s*条已注册`，与其余四处同一个命题。
+- 新增硬门检查 `executionClaims`（`checkNoExecutionClaims()`）：扫四份自证文档，
+  行内同时出现「测试语汇」与「执行结果断言」即红；**跳过围栏代码块**
+  （README 那段「AI 说 BUILD SUCCESS — 1341 例全绿」是被批判的反例，不是断言），
+  放行条件式与定义式（「才能提交」/「绿的标准」/「不算绿」）。
+- 负向证据（5 条，在 `regression-count.test.mjs`）：
+  - 文档写「1 项全绿」→ 硬门红；
+  - 写「2078 条 pass」→ 硬门红；
+  - 写「全绿才能提交」→ **不误报**（提交门槛，不是当前状态）；
+  - 围栏里的反例 → **不误报**；
+  - 「这条测试失败时先判断哪边对」→ **不误报**（讨论失败原因不是执行结果断言）。
+- 顺带修掉两处漂移：`README.md` 两次写「29 项检查」而实际 30 条（新增一条检查后暴露，
+  由既有的「N 项检查」对账抓出）；四处测试数 2080 → 2107（并发 Agent 的 proc-liveness.test.mjs 同时进来，最终计数以硬门为准）。
+
+### 4. 文档同步
+
+- `README.md`：徽章 / 代码量表 / 命令清单 / 贡献段四处测试数 2080 → 2107（并发 Agent 的 proc-liveness.test.mjs 同时进来，最终计数以硬门为准）；
+  「29 项检查」→「30 项检查」两处。
+- `CLAUDE.md`：测试数 2080 → 2107；提交前第 2 条从「全绿」（断言，核不了）改成
+  「`ℹ fail` 为 0（这一条只有当场跑的人能证明）」。
+- `docs/GUIDE.md`：那句假话改成只声明条数，并把「为什么不声称执行结果」写进正文。
+- `docs/CAPABILITIES.md`：全量测试那行从「全绿」改成「退出码 0；条数以命令输出为准」。
+- `.github/workflows/validate.yml`：注释里的测试数 2080 → 2107。
+
+---
+
+### 2026-11-23 走量指标：五个指标第一次在真实数据上跑出数（DF-083）
+
+`docs/spec/success-metrics.md` 定义了五个指标，**一个都没在算**。
+没有数字，「这个框架有没有用」永远只能靠感觉。本轮加了 `scripts/compute-metrics.mjs`
+（+ 27 条测试），在**本机 454 份 transcript / 730 MB 语料**上真跑了一遍。
+
+### 1. 结论：五个指标没有一个「完整可算」
+
+| # | 指标 | 结果 | 真实数字 |
+|---|---|---|---|
+| 1 | 每任务调用数 / token | **部分可算** | 语料普查可算：去重后 **56,090 次调用 / 233,313,263 计费 token**（2026-11-23T18:52Z）；**任务级归属 0/3** |
+| 2 | 盲重采样命中率 | 部分可算（transcript 口径） | 台账口径不可算；transcript 里 **2 条完整链**（n=2），平均重采样 **2 次** |
+| 3 | 局部定位准确率 | 不可算 | 只算出 C2（anchor ∈ outputs）**4/5**、C1 机械部分 **5/5** |
+| 4 | 误放行 / 误拦截 | 不可算 | PASS 总数可解析 **7**；**1 条链「通过后又判不通过」**（候选，非证明） |
+| 5 | 一次 vs 终态成功率 | 部分可算（transcript 口径） | first_pass **0/2**、terminal **2/2**（n=2，标注「样本量不足」） |
+
+**四个指标卡在同一条 `kind:"verdict"` 记录上**，与 `success-metrics.md` §6 的判断一致 ——
+本轮第一次把它变成了实测，而不是推断。
+
+### 2. 一个必须报的实测发现：规范指定的归属键在本仓 0 效率
+
+`success-metrics.md` §1.2 说「任务 → transcript 的归属」用 `claims.jsonl` 的 `expect.nonce`
+＋ transcript 首条 user 消息。**实测 0/3**，而且不是本脚本的 bug：
+
+```
+$ node scripts/claim-ledger.mjs observe --run 2026-11-13-output-reconciliation --session <会话>
+扫了 256 份子 agent transcript，没有一份能归属到任务（nonce 对不上，也没有 --task）。
+```
+
+**真因**：nonce 不在首条 user 消息里。实测它在 transcript 的**中段**（byte 288,185 / 423,275）——
+那是子 agent 自己 `Read` 了 `claims.jsonl`、把整行读进上下文才出现的。
+`findNonce(readHeadText(f))` 只读前 64 KiB，所以永远命中不到。
+
+代理通道（「谁写过该任务的 outputs」）也归不了：每个任务都有**多份** transcript 写过它的产出
+（实测候选数 **2 / 5 / 7**）。这不是数据缺失，是「一个 run 的产出被跨会话的多个实例反复写过」。
+
+### 3. 三个测量口径上的具体决定（都不许靠猜）
+
+- **去重取最大，不取第一条**。同一 `message.id` 的多条记录里 `usage` 并不总相同：
+  实测 256 份子 agent、29,678 个 id 里 **5,177 个是「0 与非 0 并存」** —— 取第一条会取到流式占位
+  的 0。取最大值后计费 token 96.36M，first-wins 只有 81.65M，**差 15.0%**。
+- **结局链按声明轮次排，不按完成时间排**。`50ec242b` 的 r2 的 transcript **最后**才完成
+  （10-30 00:09），而 r3/r4 在它之前（23:27/23:39）。按时间排得出一条**错的**链
+  「不通过 → 不通过 → 通过 → 通过」；按声明轮次排才是真的「不通过 → 通过 → 不通过 → 通过」。
+- **同会话两套 AC 标准必须分开**。`71f44160` 里 10 项 AC 与 12 项 AC 是**两个任务**，
+  合在一起会串成一条假链。分组键是 AC 编号集合（可判定），不是「时间接近」（不是判据）。
+
+### 4. 「算不出来的，缺什么」写进了脚本输出，不是只写在文档里
+
+`compute-metrics.mjs` 对每个算不出的指标返回 `null` + `gap` 文案，**绝不返回 0**
+（返回 0 会被下游当「比率 0%」引用）。每条都写明「要在哪个文件加哪一行」：
+
+| 缺的记录 | 加在哪 | 一处落盘能同时救活 |
+|---|---|---|
+| `kind:"verdict"` | `tasks/runs/<run>/claims.jsonl`，Phase E 每次验收后追加 | 指标 2 / 4 / 5 |
+| `kind:"locator"` + `kind:"localization"`（含 `repro` 命令） | 同一本 `claims.jsonl` | 指标 3 |
+| `kind:"usage"` | 同一本，`observe` 收活时按 nonce 顺带写 | 指标 1 的**归属**（同时修掉 §2 那个 0 效率） |
+
+### 5. 硬门的自证
+
+`check-structure.mjs` 两处登记（`PROBE_ARGS` 真调 15 个判据 + `REGISTERED` 21 个名字）。
+负向：删掉 `COMPUTE_METRICS_FNS` → 「未登记」提示从 0 条回到 **13 条**（实测）。
+
+> 这一轮里我自己差点写错的一条：初版 `metric1` 对「每个任务 × 每份 transcript」各读一次全文件，
+> 在本仓语料上是 1062 次全文件读 —— 命令直接跑不完（120s 超时被杀两次）。改成
+> 「nonce 一次扫完 + 头部 64 KiB」，实测全流程可完成。**这也说明为什么口径要写在脚本里而不是报告里：
+> 同一个数，算得快和算得对是两件事。**
+
+---
+
+### 2026-11-24 Stop hook 的定位写实：它验的是「说过的检查做了没有」（DF-056 / DF-057 / DF-058）
+
+DF-056（真实拦截 0 次）、DF-057（对诚实停下零杠杆）、DF-058（空脚本能骗过）
+指向同一件事：**代码实现的是「你说过要验证的话有没有验证过」，文档宣传的是「你说做完了到底做没做完」。**
+这一轮不改架构，做三件事：**用实测把定位说准**、**修 DF-058 里可修的那一半**、**把不修的部分记进偏差台账**。
+
+### 1. 实测：412 条判定记录的完整拆分（不是估计）
+
+`tasks/runs/stop-hook/` + `%LOCALAPPDATA%/Overwatch/stop-hook/`，10 个台账文件，2026-11-11 → 11-23。
+
+| 口径 | 条数 |
+|---|---|
+| 总判定记录 | **412** |
+| `unparsable-input`（全是 11-18 之前的老格式，`bytes` 为 0 或 13） | **214（51.9%）** |
+| 能解析的记录（**本文一律用这个当分母**） | **198** |
+| ↳ `no-checkable-claim` | **154 = 77.8%** |
+| ↳ `background-tasks-running` / `all-claims-supported` / `stop-hook-active` | 26 / 8 / 2 |
+| ↳ 真拦（`action:"block"`） | 8 |
+
+8 条 `block` 的拆分：`mode:"off"` 观察记录 **6**、合成会话 **1**（`live-probe-2`）、
+真 UUID 但落在 e2e 沙箱 **1**（`106aa1ae-…`，`hook-e2e-sandboxes/PC3-proj`）。
+→ **真实项目、真实会话的真实拦截 = 0**；那唯一一条也没有后续记录，**无「拦后补齐」闭环**。
+唯一真实主机会话 `ea4ef562-…`（87 条判定，33 条有可核对断言）：**0 条被拦**。
+
+**旧数字为什么错**：README 上一版写「台账 355 条判定里拦住过 2 条」。355 是当时的全量、2 是
+`mode:"block"` 那两条 —— 但其中 `live-probe-2` 是**合成会话**，另一条在 **e2e 沙箱**里。
+两个都不是真实项目。这不是小数点误差，是把「脚本跑过这条路」当成了「它在真实项目里生效」。
+
+### 2. 文档改成如实描述（不是降级，是改正）
+
+- `README.md` 新增「**边界二**」整节：判定表 + 412 条实测 + 「怎么读这些数字」。
+  明写 **`77.8%` 不是「AI 有 77.8% 的时候在撒谎」**，而是「这 198 次收工里 154 次
+  最后那句话根本没有可核对的完成性断言」—— 闸门对多数收工**没有触发条件**。
+- `README.md` 功能条目与进度表、`docs/CAPABILITIES.md` §3 开头同步改写；
+  §3 从「怎么开」变成「先读它验的是什么，再谈怎么开」。
+- 新增 `docs/adr/0005-stop-hook-scope.md`：定位、实测、决定、**四条反悔信号**。
+- 旧锚点 `#-为什么不能自动接力` 随章节改名失效，`README.md` / `CAPABILITIES.md` 两处引用同改。
+
+### 3. 修 DF-058 里**可修**的那一半
+
+修前实测（四条攻击形态，全部 `allow, all-claims-supported`）：
+
+```
+空脚本 exit 0 (node scripts/check-gate.mjs)  =>  allow  ← 「三个 bug 都修好了」照样过
+node --test 不存在目录（空输出）              =>  allow
+npm test 空输出                              =>  allow
+npm run lint 空输出                          =>  allow
+```
+
+修后：前四条全部 `block`，且 `reason` **点名那条命令**（只给「证据不足」模型会重跑同一个脚本）。
+
+**三条判据**，都在 `scripts/verify-claims.mjs`：
+
+1. **静默是第三态**（`EMPTY_OUTPUT_RE` / `isSilentOutput`）。`ok` 的语义**不**在这里改 ——
+   `git commit -q` / `push -q` / `sed -i` 成功时本来就静默，一律按「静默 = 不算成功」
+   会把三条真成功判成失败。所以静默只记成字段，由**族自己**决定算不算数：
+   只有 `test-count` / `build` / `vague-completion` 把「静默且非设计如此」判成 `NO_EVIDENCE`。
+2. **宿主占位符与空串同判**。实测 250 份 transcript / 53,896 个 `tool_result`：
+   空串 272 个，宿主占位 `(Bash completed with no output)` **437 个**。
+   只判空串会漏掉 **94%** 的空输出 —— 门会看起来修好了而实际没修。
+3. **只读否决**（`isReadOnlyCommand`）。`VERIFY_CMD_RE` 末段是裸文件名，不看命令结构，
+   于是 `grep -n foo check-x.mjs`、`cat check-gate.mjs` 都算「验证」。改成：
+   整条命令**每一段**都以读取动词开头 → 不算验证。实测代价 **9/2207 = 0.41%**，逐条看过全是真的只读。
+
+**另一半是防误伤，没有它修法就是错的**：`node --check` / `tsc --noEmit` / `eslint`
+按设计就静默（通过时零输出），把它们判静默会让几乎所有 JS/TS 会话被误拦 —— 有专门用例守着。
+
+**一次真实的回归代价（记下来）**：第一版把「读出来是空串」一律当静默，
+`replay-stop-gate.test.mjs` 的夹具写的是**没有 `content` 字段**的 `tool_result`，
+于是那 2 条测试红（实测 4/4 → 2/4）。修法是**区分两件事**：
+真实宿主永远写 `content`（正文或占位符），「没有 content」只出现在合成数据里，
+语义是**我们没读到输出**，不是「输出是空的」。混为一谈会把「我没读到」说成「你造了假」。
+
+### 4. 不修的写进 `tasks/accepted-deviations.md`
+
+AD-009（它本质上验不了「做没做完」）、AD-010（`UNKNOWN`/`UNCHECKABLE` 一律放行，
+对「诚实地停下」零杠杆）、AD-011（断言里的**数量**从不与实测比对：
+「1626/1626 通过」只要跑过任意一次测试运行就算 SUPPORTED，实测确认为 `allow`）。
+
+### 5. 测试
+
+`verify-claims.test.mjs` **180 → 190 条**（DF-058 的 10 条，含 2 条负向）。
+其中 1 条此前把**缺陷本身**钉成「本批未修：旧名字支按子串命中，读也能算执行」，
+本次翻转成「已修」—— 这正是那条断言当初写明的用途（「谁改了这一支，必须来这里改一行」）。
+
+---
+
+### 2026-11-24 硬门在外部项目里不再要求「照抄我们的文档」（DF-050 / DF-051 / DF-064）
+
+判据来自用户的一句话：**「那不是检查，那是要求对方复制我们整套文档」**。
+实测（`<tmp>/ext` 下一个只有 `README.md` + `git init` 的项目，拷 `scripts/` 进去跑）：
+
+| | 违规数 | 其中「规定产物」 |
+|---|---|---|
+| 改前 | **66**（旧台账记 59，本轮实测 66 —— 期间新增了检查） | **63** |
+| 改后 | **0** | **0** |
+
+`git status --porcelain` 跑门前后都是 `?? scripts/`（夹具本身），**没有新增任何东西**。
+
+### 1. 检查分「适用域」，不是加十几条开关（DF-051）
+
+根因不是某几条判据写错了，是**判据里混着两种命题**：任何仓库都该成立的（脚本能解析 /
+能 import / 可发布区无本机绝对路径 / 链接不悬空 / 无空目录），与本产品自身的规矩
+（README 必须声明不能自动接力、每个提交记 CHANGELOG、设计稿标未实现、能力清单绑命令、
+派发必须带四元组）。后一类在别人的项目里**没有对象**。
+
+- **`scripts/check-config.mjs` 新增 `CHECK_DOMAINS`**（检查名 → `universal` / `product`），
+  `CHECK_NAMES` 由它派生 —— 不再单独维护一份（两份清单必然漂）。
+  `domainOf(name)` 对未登记的名字返回 `null`，调用方**必须**当成错误。
+- **`.untildone/checks.json` 新增 `productRepo`（布尔，默认 `false`）**。
+  `false` 时 `product` 域整族不执行；`true` 时按产品自身的全部规矩自检。
+  **本仓那份配置显式写 `true`**，由 `check-config.test.mjs` 钉住。
+- **`requirePath()` 拆成两个名字**：`requireProduct()`（本产品自身的产物，缺了在
+  `productRepo=true` 时 red、`false` 时记「本轮没跑」）与 `requirePath()`（任何项目都该有的）。
+  原报错文案「它是本仓库的规定产物」在别人的项目里字面上就是要求复制文档 ——
+  名字与文案都换掉，逼每个调用点回答「这是通用命题还是我们的规矩」。
+- **`loadChecks()` 增加 `declared`**（显式写了哪些键，不含校验补的默认值）——
+  让「本仓声明了 `productRepo=true`」与「本仓没写、恰好用了默认值」可区分。
+  这是本轮**唯一新增的接口面**；10 个配置键一个没加（`productRepo` 替换掉了 `agentsDir`）。
+
+### 2. 「角色在哪」只剩一套答案（DF-064）
+
+实测三套答案是**会**分叉的：项目里 `checks.json = {"agentsDir":"team/agents"}` + `team/agents/qa.md`：
+
+```
+硬门        → 读 team/agents（按配置）
+validate-run → [validate-run] 角色表 → 框架角色目录 ./.claude/agents（0 个；试过 …）
+```
+
+修法不是「让 `roles.mjs` 也读 `checks.json`」（那是给「角色在哪」添第二个真源），
+是**删掉一个真源**：
+
+- **`checks.json` 不再有 `agentsDir` 键** —— 写进去就是「未知的键」错误（当场报，不静默）。
+- **硬门的 `AGENTS_DIR` 改为 `rolesDirFor(ROOT)`**，不再自己拼 `join(ROOT, CFG.agentsDir)`。
+- `rolesDirFor()` 恒等于 `<根>/.claude/agents` —— 与宿主加载项目角色的路径**同一个**。
+
+修后三者指向同一个字符串（本仓实测 `<repo>/.claude/agents` × 3）。
+
+### 3. 硬门不在被检查的项目里留垃圾（DF-050 的另一半）
+
+实测（`<tmp>/ext` 的陌生项目）：跑门前后 `ls -d tasks` 从「不存在」变成「`tasks/runs/` 空目录」，
+**第二次跑就报它违规**（自污染闭环）。
+
+根因不在「临时目录不该在仓库里」，是**在 import 阶段建目录**：
+`entry-symlink.test.mjs` 顶上 `const LEDGER_DIR = join(makeTmp(), 'ledgers')` 是模块级求值，
+而 `regression-count.mjs` 的探针会 **import 每一个测试文件**（只登记用例、不跑用例体）——
+于是**光是数一下测试条数**就在被检查的项目里建了目录。
+
+- **`entry-symlink.test.mjs` 的 `makeTmp()` / 账本目录改为惰性**：第一次真的 spawn 时才建。
+- **`regression-count.mjs` 的探针注入 `UNTILDONE_TEST_TMP_BASE`**，把测试自己的临时目录
+  也关进探针的沙箱 —— 「数条数」这个动作在任何项目里**零写盘**。
+  两个修法**缺一不可**（只做后者则「不该在 import 阶段建目录」这个原则仍不成立）。
+- 负向证据（`check-config.test.mjs`）：跑门前后 `git status --porcelain --untracked-files=all`
+  必须逐行相同（夹具的 `scripts/` 除外）。
+
+### 4. 其余「按盘上事实判」的调整（同属 DF-051）
+
+- **`.gitignore` 不再无条件要求存在**：判据改成正向 —— 盘上有私有路径 / 运行台账目录时
+  缺了才红；一个两者都没有的项目，没有 `.gitignore` 是**安全**的。
+- **`gitignoreFatal`**（「排除了产品本体目录」）只在 `productRepo=true` 时判：
+  那是我们在参考项目上付的学费，别人的项目忽略 `docs/` 完全可能是对的。
+- **「台账必须被 gitignore 排除」**只在台账目录**在盘上**时要求（否则是「要求排除一个
+  不存在的目录」，没有对象）。
+- **`testCount` 的「必须声明测试数」只在 `productRepo=true` 时生效**；
+  「写了就必须对」永远生效（写假数字是任何项目的问题）。
+- **`compose-agent-prompt.test.mjs` 的角色定义改惰性读取**：模块级读
+  `.claude/agents/*.md` 会让「数条数」这个 import 在没有角色目录的项目里抛错，
+  而结构门会把那条报成对方的缺陷。缺夹具时那两条用例 `t.skip` 并写明原因。
+
+### 5. 输出层面：关掉的那一族必须看得见
+
+`productRepo=false` 时，输出末尾印一行「本产品自身的规矩本轮不适用（N 条）」+
+逐条名字 + 怎么打开（`"productRepo": true`）。**不静默**：
+「本产品规矩全部通过」与「一条都没跑」在屏幕上必须是两句不同的话（DF-047 的老病）。
+
+「因本产品产物不在盘上而未覆盖」的登记**按检查聚合成一行**（不逐份报）：
+`livingDocs` 一份清单就是 16 个文件，逐条打印会让「3 条违规 + 60 行未跑」的屏幕
+看起来像这道门在指责对方 —— 那正是本条要消灭的观感。
+
+### 6. 元检查：每条检查都必须声明适用域
+
+`checkDispatchCoverage()` 新增一条比对：`CHECKS` 表里有检查没有登记域 → 当场红。
+漏登记的表现是 `domainOf()` 返回 `null`、运行循环保守地当 universal 跑 ——
+**DF-051 会以「新加的一条规矩」的形式悄悄复发**。这条把它变成一次当场红。
+
+### 7. 测试（+9 条，全部真跑子进程）
+
+`check-config.test.mjs` 新增 7 条：域完整性 / 三个面的域抽样 / `productRepo` 默认与
+本仓声明 / `declared` 语义 / 陌生项目违规 ≤ 5 且无「规定产物」文案 / **正向对照**
+（`productRepo=true` 时同一夹具必须重新报出那些产物）/ 跑门前后 `git status` 干净。
+`roles.test.mjs` 新增 2 条：`agentsDir` 键被拒 / 硬门的 `AGENTS_DIR` 取法（源码判据，
+不用 `src.includes` —— 那能被注释骗过）。
+
+回归测试数 1998 → **2073**（`check-config.test.mjs` +7、`roles.test.mjs` +2，其余是
+同批另一条线的改动）—— 四处声明同步。
+
+---
+
+### 2026-11-23 让「失败」真的可被判：裁决接线 / 覆盖生效 / 主线程自述核验（DF-079 / DF-080 / DF-082）
+
+本轮的判据来自用户的一句话：「一个没有调用点的门与不存在同形」。
+三条改动都是同一件事的三个面：**门禁写在纸上 vs. 门禁真的会响**。
+
+### 1. `deliverVerdict()` 接进真实链路（DF-080）
+
+`scripts/delivery-verdict.mjs` 有 572 行、39 条测试、**零调用点**。`grep -rn "delivery-verdict"`
+只命中它自己、它的测试、以及硬门的两处登记 —— 没有任何生产路径 import 它。
+
+- **给 `delivery-verdict.mjs` 加了 CLI**（`main()` + 入口守卫）与 `parseRedteamReport()`。
+  四类输入的读法在这里落地：`--acceptor` / `--redteam` / `--key-paths` / `--required-strong`
+  （另有 `--subject` / `--deviation-refs` / `--json`）。
+- **退出码就是裁决**：`0 PASS / 1 FAILED / 2 BLOCKED / 3 用法错误`。
+  `FAILED` 与 `BLOCKED` 分开，因为处置不同（修复后重验 vs 补采样/补强证据）。
+- **`SKILL.md` 的 Phase E 新增第 0 条**：先跑裁决，附完整命令与四行退出码对照表，
+  并写明「验收 PASS 但红队 BLOCK」是合法输入、裁决给 `BLOCKED`。
+- 报告的读取**表头驱动**，不按固定列序猜：红队表的列名换了措辞时读对，
+  列序换了也读对 —— 按列号硬读会把「说明」读成 `key_path`，然后强证据挂在一条
+  不存在的路径上，判据永远判不过而屏幕上只看得出「红队判了阻断」。
+- **读不到 ≠ 通过**：`--acceptor` 文件不存在时 exit 3，不回落成「空报告 → 没有阻断项」。
+  红队报告解析不出表时折成一条 `dispatch=block` 的 malformed 条目 —— 一份判不了的红队
+  报告不能当成「没有阻断项」，那是静默共识。
+
+负向（实跑，贴在 `scripts/delivery-verdict-wiring.test.mjs` 的头注释与本节末尾）：
+把 SKILL 里那条 `node scripts/delivery-verdict.mjs` 换成「主线程自己看着办」，
+`delivery-verdict-wiring.test.mjs` 立刻 2 条红（「Phase E 段内有一条调用」+「回退断言」）。
+
+### 2. `forbiddenContext` 的 frontmatter 覆盖生效（DF-079）
+
+现状是**配置坏了但看起来一切正常**：`roles.mjs` 承诺 frontmatter 可覆盖，
+注册表**确实读到了**，但 `checkPromptSpec` 读的是冻结表 —— 覆盖没有任何调用方消费。
+实测症状：给 `oversight-executor.md` 加 `forbiddenContext: self_assessment`，
+`independence` 仍判 `true`，理由是「该角色无额外禁止项」。
+
+- `checkPromptSpec` 新增 `roles` 参数，第 9 项**先查注册表记录，冻结表只在记录不存在时作缺省**。
+  顺序不能反：反了就等于「覆盖只在冻结表没有该角色时生效」，而那正好是 6 个角色之外的
+  所有人，是一项永远不会被注意到的半修。
+- `compose` 的 CLI 把 `rolesFor(root)` 的结果传进 spec —— **不传的话**函数会回落到
+  `defaultRoles()`（框架注册表），项目的 `.claude/agents/` 里的覆盖会在派发时被静默忽略。
+- 通过时的理由多了一句「（来源：注册表 / 冻结表）」—— 没有它，「覆盖生效」与「恰好没有
+  禁止项」在屏幕上同形。
+
+负向（`scripts/forbidden-override.test.mjs`，6 条，全部跑真 CLI 子进程）：
+- 正向：加覆盖 → `independence` 判 ✗、exit 1；
+- 反向：**去掉**覆盖 → 同样的 `self_assessment` 输入 → ✓、exit 0（否掉「永远拒绝」）；
+- 覆盖是**替换**不是合并：给 acceptor 只写 `self_assessment` 时，`review_score` 不再拦；
+- 对照组：acceptor 不写覆盖时冻结表照旧拦住（否掉「改成只读注册表」的半修）；
+- 回退：把 CLI 里的 `roles,` 那一行删掉 → 三条红（正向 + 替换 + 回退断言）。
+
+### 3. 新增叶子角色 `oversight-verifier`：核主线程自己说过的话（DF-082）
+
+背景事实：一个真实会话里主线程犯了 **7** 次错，**5** 次被 Spoke 用可复现证据抓住，
+1 次被用户抓住，1 次自己发现。而主线程的错误里**一半是事实类断言**（说了一个数字/一句话）。
+现有门禁全在核 Spoke —— 验收核交付物、红队攻击结论、批判核拆解图。
+**主线程自己不在验证范围内**，这件事本身是个洞。
+
+- `.claude/agents/oversight-verifier.md`：只核四类**可机械验证**的断言（数字 / 路径 /
+  命令输出 / grep 与行号），**不核判断**。输入是主线程本轮输出的**原文**，不是它的自我总结。
+  判定只有三值：`成立` / `不成立` / `无法核验`。
+- `SKILL.md` 新增 **Phase C.5**（汇总之后、验收之前）：派一个 `oversight-verifier`，
+  附 `compose` 命令、三种结论各自的处置、以及「为什么这一步不能省」。
+- 硬门新增 **`checkHubVerifier`**（`CHECK_NAMES` 从 28 → 29）：角色文件在、`tools` 里
+  无 `Task`/`Agent`（必须是叶子）、且 **SKILL.md 真的派发它**（判据是「派 …」这种动词形态，
+  不是「名字出现过」）。第三条是本轮的关键：`oversight-probe` 当年正是「定义在、从没派」。
+
+### 4. 只读角色的 `Bash`：新增 `bashScope`（配套改动，见「最可能错在哪」）
+
+`checkAgents()` 的规则是「`readonly: true` 不得拥有 `Bash`」。而核验类角色的职责**就是**
+跑只读命令 —— 没有 `Bash` 它只能退化成「读一遍源码觉得它对」，那是判断不是核验。
+
+- `roles.mjs` 新增 `BASH_SCOPES = ['read-only']` 与 `bashScopeOf()`，注册表带出 `bashScope`。
+- `checkAgents()` 的规则**没有放松**：修前「readonly + Bash」一律违规；修后要求
+  ① frontmatter 写 `bashScope: read-only`，**且** ② 正文有一节 `## 允许的命令` 列出具体命令。
+  两条缺一条照样红。认不出的值（`readonly` / `read-only-bash`）一律当没写 —— 与 `truthyFlag` 同理。
+
+### 负向证据（全部实跑，输出可复算）
+
+| 弄坏什么 | 期望 | 实测 |
+|---|---|---|
+| 删掉 SKILL 里的 `node scripts/delivery-verdict.mjs` | `delivery-verdict-wiring` 红 | 2 条红（含回退断言） |
+| 删掉 compose CLI 里的 `roles,` | `forbidden-override` 红 | 3 条红（正向 + 替换 + 回退） |
+| SKILL 的「派」改成「本轮不使用」 | `hub-verifier` 红，报「只被提到、没被派发」 | 红，且未误报「从不派发」另一分支 |
+| `verifier` 的 `tools` 加 `Agent` + 删掉 SKILL 引用（同一份副本） | 两条报错同时出现 | 红，「必须是叶子」+「从不派发」 |
+| 未改动的副本（对照组） | 绿 | exit 0 |
+
+**这一轮修了一条自己的假绿**：`hub-verifier.test.mjs` 第一版把两处变异分成两条用例，
+各跑一次真门（约 20–30 秒），合计 100 秒。改成「同一次运行里放两处独立变异」后
+降到 17 秒，且**更强**：一次运行里两条报错都必须出现，「只出现一条」会让用例红 ——
+那正是「某条判据悄悄失效」的形态。
+
+### 与 `docs/spec/evidence-discipline.md` §1.7.3 / §10 的关系
+
+两节此前都写着「已登记 DF-079 / DF-080，本轮不修」。`§1.7.3` 的「已知缺口」
+与 `§10` 的「当前状态：尚未接线」本轮**逐条兑现**，两节都已改成现状描述。
+
+---
+
+### 2026-11-23 失败处理的默认路径改为盲重采样（DF-081）
+
+外部实证（1.5B / 3B / 7B，匹配预算）：**盲重采样在 7B 以下是最强条件**，
+token 少 2.5–5.5 倍；把失败程序喂回去，**33–68%** 的重试复现近似相同的程序，
+而盲重采样只有 **2–14%**；「执行反馈」在一条无内容失败通知之外没有可测量的额外贡献。
+根因一句话：**失败输出是锚定源，不是信息源。**
+
+而本仓的 Phase E 只有一条路径：`不通过 → oversight-repair → 重新验收`。
+repair 拿到的正是失败上下文 —— 按上面的实证，那是会制造重复的形态。
+
+### 1. 契约新增 §8「失败处理」（`docs/spec/dispatch-contract.md`）
+
+两条路径，判据逐项对照（§8.1），不取交集：
+
+| | A. 盲重采样（**默认**） | B. 局部修复（例外） |
+|---|---|---|
+| 准入 | 无条件 | §8.3 的 **C1 定位 / C2 局部 / C3 不复用** 三条**同时**成立 |
+| 输入 | 原始任务契约 + **无内容**失败通知 | 原始任务契约 + **定位结论**（`file:line`） |
+| 明确不给 | 失败输出、验收理由正文、红队反例正文 | 失败实例的日志与薄弱点 |
+| 执行者 | 新实例（新 nonce） | 新实例（`oversight-repair` 或另一个 executor） |
+
+三条准入都是机械可判的：
+
+- **C1**：Hub 写出 `{file, line}`；`file` 在磁盘上存在、`line` ≤ 行数。
+- **C2**：`locators.map(file) ⊆ outputs`，且**每个**失败原因都有 locator（防「只定位 3 个里的 1 个」）。
+- **C3**：新 nonce ≠ 失败实例的 nonce。
+
+**「可定位性」由 Hub 判**（§8.4），**不许失败的 Spoke 自报「我能修」**。
+判错的代价不对称：误判「可定位」= 一次对着错位置的修复；误判「不可定位」= 一次重采样。
+所以判不准选 A —— 默认值本身就是这个不对称的表达。
+
+§8.6 如实列出**判不了的项**：「失败原因是否真可定位到局部」依赖 Hub 对代码的判断；
+「7B 以上自修复优于盲重采样」要求一份不存在的实验。后者**当前不可开启**（§8.5 要求本仓
+对照数据 + ADR，而 `compose` 没有任何参数能把失败输出送进新提示词）。
+
+### 2. 把「不许喂失败内容」从措辞变成检查（`scripts/compose-agent-prompt.mjs`）
+
+`--prior-failure` 是 CLI 上**真实存在**的参数，契约说「不许传具体内容」而没有任何东西拦得住它，
+那就只是一句愿望。所以新增：
+
+- `FAILURE_CATEGORIES`（`acceptance` / `redteam` / `execution`）与 `failureNoticeText()`：
+  无内容通知的**唯一合法形态**，渲染与校验共用同一份来源。
+- `failureNoticeProblem()`：**整段全等**才放行。用「包含」判的话，
+  `上一次派发失败（…）。本次从原始任务契约重新开始。另外你上次在 AC2 漏了 fail_if`
+  会被放行 —— 锚定不需要很多字，一句具体位置就够了。
+- `checkPromptSpec` 新增第 10 项 `failure_notice`，CLI 把 `priorFailure` 传进 spec。
+  不传进 spec 的话这条判据在真实调用中**恒真** —— 那是缺数 B 的同一形态，不能重演。
+
+负向：CLI 那条传参删掉 → 带内容的失败通知重新通过；测试里另做了一个「放宽成包含句式」的
+对照实现，证明攻击向量确实能穿过宽松判据而穿不过严格判据。
+
+### 3. 流程与角色同步
+
+- `SKILL.md` Phase E 从一条路径（「不通过 → repair」）改成两条：先判 C1/C2/C3，
+  任一条不满足 → 盲重采样（附 `compose` 命令）；三条全满足 → 局部修复。
+  轮次：每子树最多 3 次，其中**盲重采样最多 2 次**。
+- `oversight-repair.md`：description 从「验收不通过或锐评低于阈值时触发」改成
+  「只在可定位的局部修复路径上接手」，并列出**不会触发**的两种情形；正文要求它
+  开工前核对 C1/C2/C3、缺一条就停下来报「应走盲重采样」；输入从「验收理由 + 锐评意见」
+  改成「定位结论」；输出表第一列从验收项编号改成 `file:line`。
+- `oversight-executor.md`、`templates/dispatch.md`：重派时只收到一句无内容通知，
+  并要求看到被禁止内容时**忽略**（只写「请勿读」不是约束）。
+- `docs/GUIDE.md` 的角色表、`dispatch-contract.md` §4 的角色清册同步。
+
+### 新增测试：`scripts/failure-path-wiring.test.mjs`（15 条）
+
+守的是**流程文档与角色定义**——那部分没有函数可测，而它的失效方式是「被下次重构顺手简化掉」。
+每条都配真删一次的回退断言。其中一条第一版写错了判据：用「盲重采样」这个词判 Phase E，
+而它在段内出现 5 次，回退那一句时判据照样命中 —— **假绿**。改成锚在
+「任一条不满足 → 盲重采样」那一句之后才守得住。
+
+`compose-agent-prompt.test.mjs` 增加 7 条（判据 4 + CLI 接线 2 + 回退 1），
+其中两条 spawn 真进程，因为「只测纯函数、CLI 不传参」正是本仓付过学费的那个形态。
+
+### 验证
+
+```
+$ node scripts/check-structure.mjs   → exit 0
+$ node --test scripts/               → tests 1994 / pass 1992 / fail 0 / skipped 2（50 个文件）
+```
+
+### 2026-11-22 证据分层：把「调用成功」和「操作成功」分开，并给交付一个显式裁决函数
+
+用户给了一条外部实证：Agent 点完按钮，日志返回 `success`、测试也绿了，
+但**界面开关仍没变** —— 因为原测试只断言「调用没抛异常」。
+代码交付里的同形：单测全绿、编译 exit 0，交付物却全是 Mock，核心路径没接上。
+根因一句话：**「调用成功」被当成了「操作成功」。**
+
+### 1. 证据强度分层（`docs/spec/evidence-discipline.md` §1.5）
+
+新增强/弱两档，各自带**可判定的必要条件**：
+
+| 档 | `kind` | 判定为强证据的条件 |
+|---|---|---|
+| 强 | `test` | 必须带一条别人能照着跑的命令（没有命令的「跑过测试」= 弱证据） |
+| 强 | `artifact` / `file_content` | 必须带磁盘路径 + 真实字节数 > 0 |
+| 强 | `exit_code` | 必须带真实数字 |
+| 弱 | `self_report` / `screenshot` / `log_paste` | 永远不因「写得详细」升级 |
+
+**「独立于生成者」落成判据**：`producedBy === subject` 时 `strong` 置 false
+（自证不能当强证据）。
+
+**「关键路径」不再是形容词**，而是派发前声明的一张清单 `criteria.keyPaths = [{id,path,why}]`；
+声明的判据是「任何声称 key_path 的裁定必须指向清单里的某个 id」，清单外的判 `BLOCKED`。
+**「替代」**的判据是 `requiredStrong`：关键路径上没有任何一条强证据 → `BLOCKED`。
+
+### 2. GUI / 交互类交付规则（§1.6）
+
+区分**动作调用成功**与**业务状态改变**；后者必须由独立观察器判定。
+截图只作辅助（`screenshot` 的 `strong` 恒为 false，所以它自动过不了关键路径）。
+**本仓当前没有 GUI 交付**，所以这一节写成「适用条件 + 判定方法」而不是现行约束：
+判据 1（产物后缀是界面文件）与判据 3（产物是图片）可机械判定；
+判据 2（验收标准里出现界面名词）**不可靠**，只作提醒 —— 这条写在文档里，
+不是假装它可判定。
+
+可接受的「读界面状态」强证据是 `scripts/uia-probe.ps1 read-prompt` 那种
+「读成文本 + 回读校验 + 退出码区分」的观察器输出，不是一张图。
+
+### 3. 红队三档权限（§9）
+
+`dispatch` 枚举：`block` / `accept` / `advisory`，每档都有可判定的必要条件：
+
+- `block` 必须有 `key_path`（且在预声明清单里）
+- `accept` 必须有 `accepted_by`（风险接受要有记录，不是默默放过）
+- **缺省不是 `advisory`** —— 缺了判 `redteam_malformed` → `BLOCKED`。
+  缺省一旦可用，「忘记写」与「明知故犯」在屏幕上同形。
+- `severity` **不参与**阻断判定（它是红队的主观量，不能偷换成权限）。
+  两条测试钉死了这个方向：`high`+`advisory` 不阻断，`low`+`block` 照样阻断。
+
+每档都带回流 Phase，写在 `deliverVerdict()` 返回的 `phases[]` 里。
+
+### 4. 「验收 PASS 但红队 BLOCK」：显式裁决函数
+
+今天实测过这个形态 —— 验收判 PASS（14/14），红队判「不能交付」，**两者都成立**。
+新增 `scripts/delivery-verdict.mjs` 的 `deliverVerdict()`（纯函数），优先级固定、不是加权平均：
+
+```
+红队阻断(malformed/undeclared) → 验收非PASS → 关键路径无强证据 → PASS
+```
+
+**红队阶段刻意排在验收之前**：验收 PASS 不能抵消红队阻断 —— 加权求和等于让
+「标准写得好不好」决定标准之外的风险能不能被看见。
+`BLOCKED` 与 `FAILED` 分开返回，因为处置不同（补采样 vs 修复后重验）。
+
+### 5. 上下文隔离：核实结论是「真的生效」，但有一个死掉的覆盖路径
+
+用户要求核实 `forbiddenContext` 是真生效还是只是写着。实测结论：
+
+- **生效**：`--context-from` 是独立性检查唯一会被喂饱的入口；
+  给 `acceptor` 注入 `review_score` → exit 1、不落文件（端到端测试有）。
+- **缺陷（DF-079）**：`roles.mjs:242` 的注释承诺「frontmatter 可覆盖」，
+  注册表**确实读到了**覆盖，但 `checkPromptSpec` 读的是冻结表，
+  **没有任何调用方消费注册表那份**。实测：给 executor 的 frontmatter 加
+  `forbiddenContext: self_assessment`，`compose independence` 仍判 `true`。
+  本轮**不修**（会改所有角色的独立性语义，需单独负向验证），登记了修法与测试要求。
+
+### 6. 角色定义同步
+
+`oversight-acceptor.md`：输出加 `关键路径` 列 + `evidence-json` 块；新增「弱证据不得
+替代强证据」对照表；新增三条机械要求（结论行逐字可读 / 通过必须有逐项判定 /
+证据列不许空）；新增「你不是红队」一条。
+`oversight-redteam.md`：输出表加 `dispatch` / `key_path` 两列；新增三档权限与
+「不许省 dispatch」「不许现编 key_path」「severity 不决定权限」三条不可协商的约束；
+明确「你可以判 block 而验收同时判 PASS，这不矛盾」。
+
+### 7. 新增 39 条测试，每条配回退断言
+
+`scripts/delivery-verdict.test.mjs`：39 条。**主用例**是「验收 PASS 但红队 BLOCK → BLOCKED」
+（同一份交付只改红队那一条，结论必须翻转）。
+另有一条实测踩出来的坑写进了注释：`isAnchored('实测 12 次复现')` 第一版返回 false ——
+`\b` 基于 `\w`（只有 ASCII），中文量词 `次` 后面**没有**词边界，
+所以一条正确的判据会静默把「实测 12 次」判成不可核查。改成中/英两支数量判据。
+
+- **本文件新增 39 条测试**；总条数以 `node --test scripts/` 实跑为准
+  （同日另一条工作在并行推进，共享的「总条数」会被两边同时改，
+  所以这里只写**本次增量**，不写总数 —— 一个会被别人改的数是没法在这条里钉住的）。
+- 脚本 58 → 59 个、测试文件 48 → 49 个（本次新增两份）。
+- 硬门 26 → **27** 条：新增 `evidenceTaxonomy`（见 §8）。
+- 负向：把 `deliverVerdict` 的红队阶段删掉 → 「验收 PASS + 红队 BLOCK」那条变红；
+  把 `dispatch` 缺省回落成 `advisory` → 两条测试变红；
+  把规范三档表格里 `block` 那一行改名 → 硬门红（**实测三次，先宽松判据没抓住，
+  收紧到「表格行锚定」才抓住** —— 见 §8）。
+
+### 8. 新增硬门检查 `evidenceTaxonomy`（26 → 27 条）
+
+这条守的是「**规范里的枚举与代码里的数组必须一致**」——`checkPromptWiring()` 的同一个模式。
+散文里的 `block` / `accept` / `advisory` 与 `delivery-verdict.mjs` 的 `RT_DISPATCH`
+本来没有任何机制保证一致，改一边不改另一边时屏幕上是绿的，而读规范的人会按一个
+不存在的档位去判（DF-042 的形态）。
+
+判据三条：三档的**表格行**必须逐档存在（锚在 `| \`<档位>\` |` 这个行首，
+不是「全文出现过该词」—— 第一版就是这么写的，`block` 在别处也会出现，于是
+删掉表格那一行**不红**，实测漏掉了）；强/弱 `kind` 必须全部出现；
+「缺省不是 `advisory`」那一句必须存在（它是三档里唯一不看代码看不出来的约定）。
+
+三条各自实测过负向（改坏 → 红 → 恢复 → 绿）。
+
+### Known gaps（不藏）
+
+- **DF-080**：`deliverVerdict()` 已实现且被 39 条测试钉住，但**还没有任何生产调用点** ——
+  与 DF-042 同一种形态。规范 §10 的「调用位置」表描述的是**应当**在哪调用。
+- **DF-079**：frontmatter 覆盖路径是死的（上面 §5）。
+- §1.5.7 明说了三件**判不了**的事，其中最关键的一条：判据能核「`test` 类证据有命令」，
+  核不了「那条测试的断言是不是真的在断言业务状态」——
+  `expect(true).toBe(true)` 在机制上仍然能过。
+
+### 2026-11-22 规范声称「递归深度 3 层」，实际恒为 1 层（DF-077 / DF-078）
 
 用户问「我们是哪种多 Agent 架构」，核对角色 `tools` 时发现的契约漂移。
 
@@ -68,7 +1641,7 @@ Bash / Edit / Glob / Grep / Read / WebFetch / WebSearch / Write
 **这个仓库有 `checkTestCount()` 专门防「文档里的测试数漂了」，
 却没有对应的东西防「文档里的检查数漂了」，而后者是本仓最常被引用的自证。**
 
-## [Unreleased] - 2026-11-22 我上一轮的修法让 doctor 在健康时 100% 说反话（DF-076）
+### 2026-11-22 我上一轮的修法让 doctor 在健康时 100% 说反话（DF-076）
 
 红队 Agent 指出、主线程复现。**这是一次修出来的回归，比它修的问题更严重。**
 
@@ -118,7 +1691,7 @@ $ OVERWATCH_STATE_DIR=/tmp/fx node scripts/overwatch.mjs
 **这是对的**（总比说「齐了」好），但意味着默认配置下 `doctor` 经常给不出结论。
 建议提高默认预算或把 watcher 项挪前。
 
-## [Unreleased] - 2026-11-22 我上一轮给 DF-066 加的护栏会误报 12/58，改成修根因（DF-074）
+### 2026-11-22 我上一轮给 DF-066 加的护栏会误报 12/58，改成修根因（DF-074）
 
 锐评 Agent 指出、主线程复现。这一条是**我自己引入的比原 bug 更坏的东西**。
 
@@ -183,7 +1756,7 @@ $ node scripts/build-payload.mjs --out /tmp/x
 测试照样全绿，差点误判成「测试抓不住回归」。最后用「把旧实现写进一个文件、
 再 splice 进副本」才干净。**改了没跑就是没改，而这里是「以为改了」。**
 
-## [Unreleased] - 2026-11-22 台账 72 条里正则只看得见 70 条（DF-073）
+### 2026-11-22 台账 72 条里正则只看得见 70 条（DF-073）
 
 批判 Agent 指出、主线程复核并修。
 
@@ -212,7 +1785,7 @@ $ grep -cP '^### DF-d+ [' tasks/dev-findings.md     → 72
 负向（都在 `/tmp` 副本做）：`[bogus-state]` 与 `[bogus state]` 现在都报「不在枚举内」；
 把那行正则退回 `[a-z]+` → 同一个 `[bogus-state]` **零命中**。
 
-## [Unreleased] - 2026-11-22 补记 DF-071，并修掉硬门的两条误报提示
+### 2026-11-22 补记 DF-071，并修掉硬门的两条误报提示
 
 ### 补记一条我漏掉的（DF-071）
 
@@ -240,7 +1813,7 @@ transcript 峰值 rss 只从 **708MB 降到 677MB（-4.4%）**，51 行复杂度
 
 修后：`grep -c "未登记"` = **0**（原来 2 条）。
 
-## [Unreleased] - 2026-11-21 守护进程死后 43 小时，`--health` 还在打「✓ log 正常」（DF-068/069/070）
+### 2026-11-21 守护进程死后 43 小时，`--health` 还在打「✓ log 正常」（DF-068/069/070）
 
 现场：`watch.mjs` 死了 **43 小时**（`SIGABRT`，原生层 `node::Realloc` 断言失败，
 `asked.mjs:257` 整文件 `readFileSync`）。派测绘 + 检索两个 Agent 摸底，
@@ -305,7 +1878,7 @@ node scripts/overwatch.mjs  (总结行) → **但后台监视装着却没在工�
 
 负向：把 `const aged = ...` 改成 `const aged = false;` → DF-069 测试红（170/171）。
 
-## [Unreleased] - 2026-11-21 剥注释会吞掉真导入，载荷可能交付一个一跑就崩的脚本（DF-066）
+### 2026-11-21 剥注释会吞掉真导入，载荷可能交付一个一跑就崩的脚本（DF-066）
 
 审查 DF-063（`render-plan` 不在载荷里）时顺手捞到的，与 DF-063 无关，但严重得多。
 
@@ -357,7 +1930,7 @@ scriptClosure('scripts/tui-theme.mjs') → [ 'scripts/tui-theme.mjs' ]，problem
 
 新增 3 条测试（吞掉必须报 / 自指不许误报 / 提到已删除路径不许误报）。
 
-## [Unreleased] - 2026-11-21 载荷形态下角色表不是空的：框架角色目录按**实际布局**发现（DF-062）
+### 2026-11-21 载荷形态下角色表不是空的：框架角色目录按**实际布局**发现（DF-062）
 
 DF-060 修好了「载荷里的脚本找得到」，但紧接着暴露下一段：**脚本找得到，角色找不到**。
 `scripts/roles.mjs` 的 `AGENTS_DIR` 是模块加载时求值的常量
@@ -492,7 +2065,7 @@ DF-031/033/039/040/041/047 都是「门报绿但检查没跑」的同一形状�
   而回落到 `<abs>/…`。**不泄漏、可区分，但前缀会因机器而异**。本轮所有实测都在一台
   Windows 上做，**没有跨平台证据** —— 别把「它能识别同一目录的两种写法」当成已验证的结论。
 
-## [Unreleased] - 2026-11-21 交付的载荷里终于有脚本了，SKILL 的 14 条命令不再全是 404（DF-060）
+### 2026-11-21 交付的载荷里终于有脚本了，SKILL 的 14 条命令不再全是 404（DF-060）
 
 `dist/payload/` 里一直是 12 个 agent + 1 个 skill、**0 个脚本**，而 `SKILL.md` 有 14 处
 `node scripts/x.mjs`（agents/ 里还有 4 处）。方案 Agent 在一个只含 `README.md` 的外部项目里实测
@@ -535,7 +2108,7 @@ DF-031/033/039/040/041/047 都是「门报绿但检查没跑」的同一形状�
 - 硬门抓到的两次真问题：加测试后注册数 1908 → 1914 → 1915，四份文档没同步（改了）；
   两个新导出未登记 `PROBE_ARGS`（登记了）。
 
-## [Unreleased] - 2026-11-21 CI 红不是平台差异：加了一条测试没改四份文档，并把「平台无关」变成可执行断言（DF-049）
+### 2026-11-21 CI 红不是平台差异：加了一条测试没改四份文档，并把「平台无关」变成可执行断言（DF-049）
 
 CI `validate` 在 `979097c` 上红，报「文档写 1905 / 实跑注册 1906」。当时的归因是
 「`skip: process.platform !== 'win32'` 让真实注册数天然平台相关」，因此打算退回源码字面量计数。
@@ -584,7 +2157,7 @@ CI `validate` 在 `979097c` 上红，报「文档写 1905 / 实跑注册 1906」
 
 ---
 
-## [Unreleased] - 2026-11-21 测试数硬门改数真实注册：文档不再被逼写一个错的数（DF-048）
+### 2026-11-21 测试数硬门改数真实注册：文档不再被逼写一个错的数（DF-048）
 
 `check-structure.mjs` 的 `checkTestCount()` 数的是源码里 `^\s*test\(` 的字面量。
 2026-11-21 实测：字面量 1873，`node --test scripts/` 报 `ℹ tests 1876` ——
@@ -635,7 +2208,7 @@ README 里那句「由硬门数源码 `test(` 调用对账」改成「由硬门�
 
 ---
 
-## [Unreleased] - 2026-11-21 6 个常量参数化：别人项目里跑硬门，42 条红线降到「真正该报的」（DF-046）
+### 2026-11-21 6 个常量参数化：别人项目里跑硬门，42 条红线降到「真正该报的」（DF-046）
 
 派单的红队实测：`%TEMP%` 下建一个 4 文件的真项目跑 `check-structure.mjs`，报 **42 条违规，
 其中 40 条与那个项目毫无关系** —— 缺口不是 24 个函数要重构，是 **6 个常量把本仓库的形状
@@ -730,7 +2303,7 @@ README 里那句「由硬门数源码 `test(` 调用对账」改成「由硬门�
 - 别人项目里那 10 条「本产品规矩」检查要么补齐要么显式关掉，没有第三条路。
   这是有意的：**能关，但关掉看得见**。
 
-## [Unreleased] - 2026-11-21 「检查没跑」与「检查通过」不再同形，并加一条元检查守住 dispatch（DF-047）
+### 2026-11-21 「检查没跑」与「检查通过」不再同形，并加一条元检查守住 dispatch（DF-047）
 
 本仓库最稳定的失效模式：**目标不存在就静默放行**。`scripts/check-structure.mjs` 里有
 **30 处** `if (!existsSync(...)) return;` —— 门报绿，而那条检查一个字都没查。
@@ -839,7 +2412,7 @@ dispatch 调用从运行块里删掉，硬门照样 `✓ 结构检查全部通�
 - **没有把 `LIVING_DOCS` 的手写清单改成自动发现**（会引出 100+ 条历史文档误报）。
   缺口的规模由 `checkLivingDocsCoverage()` 与 `livingDocsScan` 配置表达，默认关。
 
-## [Unreleased] - 2026-11-21 注册表「模块加载时求值」→「按根求值」（DF-045）
+### 2026-11-21 注册表「模块加载时求值」→「按根求值」（DF-045）
 
 上一轮（DF-044）把 9 处硬编码收敛成 `scripts/roles.mjs`，但留下了**同一个根因的 6 个落点**：
 `discoverRoles()` 在**模块加载时**求值、且不带参数 → 永远读**框架自己**的 `.claude/agents/`。
@@ -934,7 +2507,7 @@ D2 判据验证（`%TEMP%` 下一个真项目，角色叫 `qa` / `reviewer`）�
 
 ---
 
-## [Unreleased] - 2026-11-21 「两个根」拆分：台账不再写进框架仓库（DF-043·B）
+### 2026-11-21 「两个根」拆分：台账不再写进框架仓库（DF-043·B）
 
 ### Fixed
 
@@ -1002,7 +2575,7 @@ D2 判据验证（`%TEMP%` 下一个真项目，角色叫 `qa` / `reviewer`）�
 
 ---
 
-## [Unreleased] - 2026-11-21 角色注册表：9 处硬编码收敛成 1 个 `scripts/roles.mjs`（DF-044）
+### 2026-11-21 角色注册表：9 处硬编码收敛成 1 个 `scripts/roles.mjs`（DF-044）
 
 ### Fixed
 
@@ -1060,7 +2633,7 @@ D2 判据验证（`%TEMP%` 下一个真项目，角色叫 `qa` / `reviewer`）�
 - 新增角色仍要在 `SKILL.md` 里被派发一次 —— 那是 `checkAgentReachability()`（DF-015）
   在守「定义了却从不被派发」，与本次清单无关，不该顺手关掉。
 
-## [Unreleased] - 2026-11-21 `replay-stop-gate` 边读边算（修我自己造的内存炸弹）
+### 2026-11-21 `replay-stop-gate` 边读边算（修我自己造的内存炸弹）
 
 ### Fixed
 
@@ -1076,7 +2649,7 @@ D2 判据验证（`%TEMP%` 下一个真项目，角色叫 `qa` / `reviewer`）�
   这是我自己造的 bug。同一个脚本早先还被发现过一次「模块顶层执行导致硬门 import 时
   真的跑全量回放」，两处都是同一个毛病：**没想清楚这个脚本会被谁在什么时候调用。**
 
-## [Unreleased] - 2026-11-21 两条硬约束的机械实现接上调用链（DF-042）
+### 2026-11-21 两条硬约束的机械实现接上调用链（DF-042）
 
 审计发现：硬约束 2（≥5 Agent 含锐评/验收/修复）与硬约束 3（锐评不得看执行者自评）
 **都有机械实现，但在真实调用链上一次也触发不了**。两处的形状相同——
@@ -1130,7 +2703,7 @@ D2 判据验证（`%TEMP%` 下一个真项目，角色叫 `qa` / `reviewer`）�
 
 ---
 
-## [Unreleased] - 2026-11-21 README 按参考项目骨架重写（中英两份）
+### 2026-11-21 README 按参考项目骨架重写（中英两份）
 
 用户要求「完全学习参考项目的 README」，但本仓库不是 App、没有 Release、star 为 0，
 所以照搬骨架里有两段不能照抄（版本以 Releases 为准 / Star History + Contributors），
@@ -1212,7 +2785,7 @@ D2 判据验证（`%TEMP%` 下一个真项目，角色叫 `qa` / `reviewer`）�
 
 ---
 
-## [Unreleased] - 2026-11-21 `DF-041` 修复：叫停文件从「一个路径」变成「一族路径」
+### 2026-11-21 `DF-041` 修复：叫停文件从「一个路径」变成「一族路径」
 
 缺陷（登记于 `tasks/dev-findings.md` `DF-041`，`open` → `fixed`）：
 `stop-verify-hook.mjs` 的 `pausePathFor()` 硬编码了旧状态目录名
@@ -1285,7 +2858,7 @@ D2 判据验证（`%TEMP%` 下一个真项目，角色叫 `qa` / `reviewer`）�
 
 ---
 
-## [Unreleased] - 2026-11-21 路径判据之上再加一条：没有盘符的本机标识符
+### 2026-11-21 路径判据之上再加一条：没有盘符的本机标识符
 
 上一轮（见本文件下方「硬门那道『零盘符』检查其实只认 7 个目录名」）把 8 条本机绝对路径
 脱敏了，判据也从「7 个前缀」改成「任意盘符」。**还剩一处漏网，而且性质不同**：
@@ -1348,7 +2921,7 @@ D2 判据验证（`%TEMP%` 下一个真项目，角色叫 `qa` / `reviewer`）�
 
 ---
 
-## [Unreleased] - 2026-11-21 死链判据的范围从手写清单改成问 git：根级四份文档第一次被守住
+### 2026-11-21 死链判据的范围从手写清单改成问 git：根级四份文档第一次被守住
 
 `scripts/check-links.mjs` 与 `check-structure.mjs` 的 `checkLinks()` 是**两份实现、同一份
 手写清单**：`['README.md', 'CLAUDE.md']` + `walk('docs')`。于是根级
@@ -1549,7 +3122,7 @@ $ node scripts/check-structure.mjs
 
 ---
 
-## [Unreleased] - 2026-11-21 硬门那道「零盘符」检查其实只认 7 个目录名
+### 2026-11-21 硬门那道「零盘符」检查其实只认 7 个目录名
 
 审计的一行结论：**可发布区的路径检测正则覆盖不到真实泄漏**。原判据是
 
@@ -1755,7 +3328,7 @@ maven 路径换成 `<drive>:/<sdk 目录>/bin/mvn.cmd`（`doesNotMatch` 的断�
 
 ---
 
-## [Unreleased] - 2026-11-19 第三轮（第二轮验收判 FAIL 后的修复：分块回扫的三个静默丢数据点）
+### 2026-11-19 第三轮（第二轮验收判 FAIL 后的修复：分块回扫的三个静默丢数据点）
 
 上一段修好五条、但**新引入**一个判据级缺陷：分块回扫在块边界静默丢整行，而 `truncated`
 仍报 `false`。失效方向是「静默误拦」，与本闸自己声明的 fail-open 相反 —— 独立验收判 **FAIL**。
@@ -1850,7 +3423,7 @@ for (let i = 0; n < MB + Math.floor(Buffer.byteLength(ask) / 2); i++) {
 
 ---
 
-## [Unreleased] - 2026-11-19 晚（独立验收判 FAIL 后的修复：六条，第一条使判据从未执行过）
+### 2026-11-19 晚（独立验收判 FAIL 后的修复：六条，第一条使判据从未执行过）
 
 上一段（同日）交付的 `ask.minQuestionsBeforeWrite` 被独立验收判 **FAIL**。六条缺陷，
 第一条是致命的：**判据在真实宿主上从不执行**。这一段的每一条都是先复现再修，
@@ -1931,7 +3504,7 @@ for (let i = 0; n < MB + Math.floor(Buffer.byteLength(ask) / 2); i++) {
 
 ---
 
-## [Unreleased] - 2026-11-19（写前闸多一道闸：第一次写之前，先问够 N 个问题）
+### 2026-11-19（写前闸多一道闸：第一次写之前，先问够 N 个问题）
 
 用户原话是这条改动的**判据来源**，不是修饰：
 
@@ -1946,7 +3519,7 @@ for (let i = 0; n < MB + Math.floor(Buffer.byteLength(ask) / 2); i++) {
   | 值 | 行为 |
   |---|---|
   | `0`（默认） | 判据不启用。**连 transcript 都不读** —— 测试里用一个会抛异常的 `getActivity` 钉住了这一点，而不是看代码里有没有 `if` |
-  | `N>0` | 第一次写之前必须已有 ≥N 个**不同**问题（`AskUserQuestion` + `ExitPlanMode`，判据实现是 `pre-write-gate.mjs` 的 `isAskToolName()`）。**三处判据并不统一**：`measure-ask-vs-tell.mjs` 用自己的 `ASK_TOOLS`（行为等价、实现不同），`question-audit.mjs` 主分支硬编码只认 `AskUserQuestion` —— 只有 `ExitPlanMode` 的会话，闸门数 1、审计数 0。**2026-11-20 验收判 FAIL 时指出**：本条此前写「三处一处口径」，那是假的；再往前一版写「与 question-audit.mjs 同口径」，也是假的 |
+  | `N>0` | 第一次写之前必须已有 ≥N 个**不同**问题（`AskUserQuestion` + `ExitPlanMode`，判据实现是 `pre-write-gate.mjs` 的 `isAskToolName()`）。**三处判据并不统一**：`measure-ask-vs-tell.mjs` 用自己的 `ASK_TOOLS`（行为等价、实现不同），`question-audit.mjs` 主分支硬编码只认 `AskUserQuestion` —— 只有 `ExitPlanMode` 的会话，闸门数 1、审计数 0。**2026-11-20 验收判 FAIL 时指出**：本条此前写「三处一处口径」，那是假的；再往前一版写「与 question-audit.mjs 同口径」，也是假的 **【2026-12-08 更正】本行后半句「主分支硬编码只认 AskUserQuestion / 审计数 0」在写下的同一提交 `53d007f` 里就不成立——该提交同时给 `question-audit.mjs` 加了 `ExitPlanMode` 分支并 import `isAskToolName()`；实测只含 `ExitPlanMode` 的 transcript 审计 `askCalls=1`。详见 [Unreleased] 2026-12-08 条目** |
   | 环境变量 | `OW_ASK_MIN_QUESTIONS` **优先于**配置文件（临时试跑用） |
 
   五条判据细节，每条都是判据的一部分：
@@ -2039,7 +3612,7 @@ for (let i = 0; n < MB + Math.floor(Buffer.byteLength(ask) / 2); i++) {
 
 ---
 
-## [Unreleased] - 2026-11-18（让 `--health` 分得出「进程死了」和「进程卡住了」）
+### 2026-11-18（让 `--health` 分得出「进程死了」和「进程卡住了」）
 
 ### Added
 
@@ -2115,7 +3688,7 @@ PID 启动时刻对不上 → 「已被别的进程复用」+ 重启；PID 吻�
 
 ---
 
-## [Unreleased] - 2026-11-18（两条闸改成幂等的；顺手让一道从未跑过的门禁开口说话）
+### 2026-11-18（两条闸改成幂等的；顺手让一道从未跑过的门禁开口说话）
 
 ### Fixed
 
@@ -2171,7 +3744,7 @@ PID 启动时刻对不上 → 「已被别的进程复用」+ 重启；PID 吻�
   （直接数总行数会看到 +2，那全是本会话自己的 Bash 调用触发的真 hook ——
   把「工具在记自己」当成测试泄漏，是这类核对最常见的错法。）
 
-## [Unreleased] - 2026-11-18（先量清单机制的覆盖率，再决定要不要给它加闸）
+### 2026-11-18（先量清单机制的覆盖率，再决定要不要给它加闸）
 
 ### Fixed
 
@@ -2202,7 +3775,7 @@ PID 启动时刻对不上 → 「已被别的进程复用」+ 重启；PID 吻�
   **负向验证**：关掉沙箱过滤 → 「沙箱目录必须被排除」这条测试变红；恢复后 5/5 绿。
   测试用**构造语料**而不是本机真实数据（测试不该读用户的 500 份 transcript）。
 
-## [Unreleased] - 2026-11-18（同一件事不再通知两遍）
+### 2026-11-18（同一件事不再通知两遍）
 
 ### Fixed
 
@@ -2225,7 +3798,7 @@ PID 启动时刻对不上 → 「已被别的进程复用」+ 重启；PID 吻�
   测试第一条先断言「两条件确实不同键」，把这个前提也钉住 —— 否则将来 `dedupeKey` 改了，
   这个测试会退化成测不到东西的空壳。
 
-## [Unreleased] - 2026-11-18（开闸之后去查「它到底有没有用」，然后删掉一组没人能复现的数字）
+### 2026-11-18（开闸之后去查「它到底有没有用」，然后删掉一组没人能复现的数字）
 
 ### Fixed
 
@@ -2250,7 +3823,7 @@ PID 启动时刻对不上 → 「已被别的进程复用」+ 重启；PID 吻�
   **两个方向都缺可信数据。** 现在 `mode=block` 已生效，真实拦截会带
   `outcome:"blocked"` 落进台账 —— 攒到 20+ 次再回答，在那之前这个问题没有答案。
 
-## [Unreleased] - 2026-11-18（Stop 闸真的打开了；并更正「怎么开」的错误建议）
+### 2026-11-18（Stop 闸真的打开了；并更正「怎么开」的错误建议）
 
 ### Changed
 
@@ -2281,7 +3854,7 @@ PID 启动时刻对不上 → 「已被别的进程复用」+ 重启；PID 吻�
   但它换来的是「根本开不起来」，代价更大。现在改成写进 `settings.local.json` 的
   `env` 块，临时关掉走叫停路径（建一个空的 `stop-hook.PAUSE` 文件，立刻生效）。
 
-## [Unreleased] - 2026-11-18（先量「开 Stop 闸会拦多少」，再谈开不开）
+### 2026-11-18（先量「开 Stop 闸会拦多少」，再谈开不开）
 
 ### Added
 
@@ -2312,7 +3885,7 @@ PID 启动时刻对不上 → 「已被别的进程复用」+ 重启；PID 吻�
   会真的跑一遍全量回放并把中文写到子进程 stdout，导致硬门那一步拿不到 JSON 而**静默放弃**。
   已收进 `main()` + 入口守卫（守卫用 `realpathSync` 而非 `resolve`，否则符号链接下会静默失效）。
 
-## [Unreleased] - 2026-11-18（写前闸认得出 `sed` 了；并处理一条编造实测的注释）
+### 2026-11-18（写前闸认得出 `sed` 了；并处理一条编造实测的注释）
 
 ### Fixed
 
@@ -2349,7 +3922,7 @@ PID 启动时刻对不上 → 「已被别的进程复用」+ 重启；PID 吻�
   前者是并发负载下测的。但**用作预算阈值必须取偏大的那个**（低估会让人在预算已经不够时还去跑），
   所以常量 420 不动，只把两组数都写下来，免得下一个人空载测一次就把它改小。
 
-## [Unreleased] - 2026-11-18（第一屏承诺与正文对齐；两道闸开始真跑）
+### 2026-11-18（第一屏承诺与正文对齐；两道闸开始真跑）
 
 ### Changed
 
@@ -2450,7 +4023,7 @@ PID 启动时刻对不上 → 「已被别的进程复用」+ 重启；PID 吻�
   注册后本会话立刻生效，339 次调用里 22 次 `allow`（有证据放行）、316 次 `passthrough`、
   **1 次 `would-deny`** —— 那 1 次是误判，已登记 `DF-027`。
 
-## [Unreleased] - 2026-11-18（文档指向真实名字；实测数字与文档对齐）
+### 2026-11-18（文档指向真实名字；实测数字与文档对齐）
 
 ### Fixed
 
@@ -2487,7 +4060,7 @@ PID 启动时刻对不上 → 「已被别的进程复用」+ 重启；PID 吻�
   `sqcola/Overwatch`（账号与仓库都错）。本文件自己规定「每条必须写出处」，
   头部却一直是错的，而它是读者第一眼看到的东西。
 
-## [Unreleased] - 2026-11-17（改名 UntilDone；README 变成漏斗 + 中英双语）
+### 2026-11-17（改名 UntilDone；README 变成漏斗 + 中英双语）
 
 ### Changed
 
@@ -2539,7 +4112,7 @@ PID 启动时刻对不上 → 「已被别的进程复用」+ 重启；PID 吻�
   两次错在同一件事：**耗时是环境的函数，不是复杂度的函数**。新判据看方向 —— O(n) 的每字符成本
   随 n 增大而下降后趋平，O(n²) 的随 n 线性上升。**负向验证**：回退成 O(n²)，每字符成本涨 13.31 倍。
 
-## [Unreleased] - 2026-11-16（屏幕不再隐瞒丢了什么；「问了没答」改走同一判据；停机交还要带接地引用）
+### 2026-11-16（屏幕不再隐瞒丢了什么；「问了没答」改走同一判据；停机交还要带接地引用）
 
 ### Added
 
@@ -2668,7 +4241,7 @@ PID 启动时刻对不上 → 「已被别的进程复用」+ 重启；PID 吻�
 
 ---
 
-## [Unreleased] - 2026-11-14（三个决定落地：应用形态、主指标、入口与 plan）
+### 2026-11-14（三个决定落地：应用形态、主指标、入口与 plan）
 
 > 用户当日拍板三条：**「留，并且改主指标」**（命题保留）、**「我们这个项目是应用不是插件」**、
 > **「都做」**。本节记因此产生的代码。
@@ -3121,7 +4694,7 @@ PID 启动时刻对不上 → 「已被别的进程复用」+ 重启；PID 吻�
 
 ---
 
-## [Unreleased] - 2026-11-14（产品形态审计：干净 clone 上硬门必红，CI 连续 9 次失败）
+### 2026-11-14（产品形态审计：干净 clone 上硬门必红，CI 连续 9 次失败）
 
 > 六份审计（陌生人走查 / 能力核验 / 命题落差 / 可移植性 / 红队拆解 / 产品层设计）
 > 加本机复核。**结论是产品形态没有搭起来，缺口在产品定义而非工程量。**
@@ -3204,7 +4777,7 @@ PID 启动时刻对不上 → 「已被别的进程复用」+ 重启；PID 吻�
 
 ---
 
-## [Unreleased] - 2026-11-14（verify-claims：原话被挖空 —— 展示改走 `map` 还原原文）
+### 2026-11-14（verify-claims：原话被挖空 —— 展示改走 `map` 还原原文）
 
 > **缺陷已实测复现，不是设计推演。** `scripts/verify-claims.mjs --days 1` 原样输出：
 >
@@ -3386,7 +4959,7 @@ PID 启动时刻对不上 → 「已被别的进程复用」+ 重启；PID 吻�
 
 ---
 
-## [Unreleased] - 2026-11-14（主线程写的提示词：分层 + 派发前的机器检查）
+### 2026-11-14（主线程写的提示词：分层 + 派发前的机器检查）
 
 > 产出：`scripts/compose-agent-prompt.mjs` + `scripts/compose-agent-prompt.test.mjs`（50 条）+
 > 报告 `docs/design/2026-11-14-main-thread-authored-prompts.md`（索引已登记）。
@@ -3531,7 +5104,7 @@ PID 启动时刻对不上 → 「已被别的进程复用」+ 重启；PID 吻�
 
 ---
 
-## [Unreleased] - 2026-11-14（中断的**代价**：按返工需求率重算，并发现「中断=返工」不成立）
+### 2026-11-14（中断的**代价**：按返工需求率重算，并发现「中断=返工」不成立）
 
 > 产出：`scripts/measure-intervention-cost.mjs` + `scripts/measure-intervention-cost.test.mjs`（43 条）+
 > 报告 `docs/research/2026-11-14-intervention-cost.md`（索引已登记）。
@@ -3580,7 +5153,7 @@ PID 启动时刻对不上 → 「已被别的进程复用」+ 重启；PID 吻�
 
 ---
 
-## [Unreleased] - 2026-11-14（写前闸原型：`PreToolUse` 上「第一次写之前先读项目」跑通闭环）
+### 2026-11-14（写前闸原型：`PreToolUse` 上「第一次写之前先读项目」跑通闭环）
 
 > 产出：`scripts/pre-write-gate.mjs` + `scripts/pre-write-gate.test.mjs`（66 条）+
 > `templates/pre-write-gate.settings.json`。报告 `docs/research/2026-11-14-pre-write-gate-prototype.md`
@@ -3629,7 +5202,7 @@ PID 启动时刻对不上 → 「已被别的进程复用」+ 重启；PID 吻�
 
 ---
 
-## [Unreleased] - 2026-11-14（PreToolUse 契约：`exit 2` 与 Stop hook 一样不拦，拒绝循环没有宿主兜底）
+### 2026-11-14（PreToolUse 契约：`exit 2` 与 Stop hook 一样不拦，拒绝循环没有宿主兜底）
 
 > 产出：报告 `docs/research/2026-11-14-pretooluse-desktop-verification.md`（`docs/research/README.md` 已登记）。
 > 实验脚本与原始日志在 `.tmp-analysis/pretooluse-lab/`（gitignored，**不发布**）。
@@ -3674,7 +5247,7 @@ PID 启动时刻对不上 → 「已被别的进程复用」+ 重启；PID 吻�
 
 ---
 
-## [Unreleased] - 2026-11-14（执行期中断：按用户口径重算，并把「提问算成本」那条推导拆开）
+### 2026-11-14（执行期中断：按用户口径重算，并把「提问算成本」那条推导拆开）
 
 > 产出：`scripts/measure-execution-phase.mjs`（新增，纯函数导出 + CLI + `--json`）、
 > `scripts/measure-execution-phase.test.mjs`（37 条）、
@@ -3731,7 +5304,7 @@ PID 启动时刻对不上 → 「已被别的进程复用」+ 重启；PID 吻�
 
 ---
 
-## [Unreleased] - 2026-11-13（Bash 写入识别：从「一律不认」到「可判定才认」，并给误判设了几道硬闸）
+### 2026-11-13（Bash 写入识别：从「一律不认」到「可判定才认」，并给误判设了几道硬闸）
 
 > 产出：`scripts/claim-ledger.mjs`（新增 `bashWrites` / `bashWriteScan` / `observedWriteScan` 三个导出，
 > `observe` 接上 Bash 通道并报告「判不出」的计数）、`scripts/claim-ledger.test.mjs`（+13 用例，含 3 条真实回退）、
@@ -3792,7 +5365,7 @@ PID 启动时刻对不上 → 「已被别的进程复用」+ 重启；PID 吻�
 
 ---
 
-## [Unreleased] - 2026-11-13（产出对账 · 接进派发链路：从「工具存在」到「有人在调」）
+### 2026-11-13（产出对账 · 接进派发链路：从「工具存在」到「有人在调」）
 
 > 产出：`scripts/validate-run.mjs`（`outputs` 必填 + `checkOutputs` / `outputPathError` /
 > `outputPathKey` 三个导出）、`scripts/validate-run.test.mjs`（+12 用例，含 1 条真实回退）、
@@ -3849,7 +5422,7 @@ PID 启动时刻对不上 → 「已被别的进程复用」+ 重启；PID 吻�
 
 ---
 
-## [Unreleased] - 2026-11-13（产出对账：子 agent 干完了活，主线程凭什么知道）
+### 2026-11-13（产出对账：子 agent 干完了活，主线程凭什么知道）
 
 > 产出：`scripts/claim-ledger.mjs`（新脚本，31 个导出 / 6 个子命令）、
 > `scripts/claim-ledger.test.mjs`（+46 用例）、`scripts/check-structure.mjs`（导出登记 + 探针参数）、
@@ -3897,7 +5470,7 @@ PID 启动时刻对不上 → 「已被别的进程复用」+ 重启；PID 吻�
 
 ---
 
-## [Unreleased] - 2026-11-12（日志轮转：交来的「静默 4 小时」是影子目录，改修「失败不可见」）
+### 2026-11-12（日志轮转：交来的「静默 4 小时」是影子目录，改修「失败不可见」）
 
 > 产出：`scripts/watch.mjs`（`createLogger` / `healthCheck` / `formatHealth` + 3 个新导出）、
 > `scripts/watch.test.mjs`（+7 用例 DFS-01…DFS-07）、`scripts/check-structure.mjs`（导出登记 + 探针参数）、
@@ -3959,7 +5532,7 @@ DFS-01…DFS-07 + DFS-02b）。`node scripts/check-structure.mjs` → 通过。
 
 ---
 
-## [Unreleased] - 2026-11-13（事实清单：在多次结论翻转之后，给一份能信任的基线）
+### 2026-11-13（事实清单：在多次结论翻转之后，给一份能信任的基线）
 
 > 产出：`docs/FACTS.md`（新增）。入口登记在 `docs/README.md` 的两处表里。
 >
@@ -4086,7 +5659,7 @@ DFS-01…DFS-07 + DFS-02b）。`node scripts/check-structure.mjs` → 通过。
 
 ---
 
-## [Unreleased] - 2026-11-13（文档长效机制：把「记得同步」换成「不同步就红」）
+### 2026-11-13（文档长效机制：把「记得同步」换成「不同步就红」）
 
 > 报告：`docs/research/2026-11-13-doc-sync.md`（含一致性巡检、四类机制的取舍与「不值得做」的理由）。
 >
@@ -4139,7 +5712,7 @@ DFS-01…DFS-07 + DFS-02b）。`node scripts/check-structure.mjs` → 通过。
 
 ---
 
-## [Unreleased] - 2026-11-13（Stop hook 放行样本记录：先攒分布，再决定加不加规则）
+### 2026-11-13（Stop hook 放行样本记录：先攒分布，再决定加不加规则）
 
 > 报告：`docs/research/2026-11-13-hook-sample-logging.md`（含漏检形态、字段设计、分析命令用法）。
 >
@@ -4186,7 +5759,7 @@ DFS-01…DFS-07 + DFS-02b）。`node scripts/check-structure.mjs` → 通过。
 
 ---
 
-## [Unreleased] - 2026-11-12（Stop hook 端到端验证：闸门能拦，但这台机器上很少有机会拦）
+### 2026-11-12（Stop hook 端到端验证：闸门能拦，但这台机器上很少有机会拦）
 
 > 报告：`docs/research/2026-11-12-stop-hook-e2e-validation.md`（含两次实验事故、样本量、污染说明）。
 >
@@ -4221,7 +5794,7 @@ DFS-01…DFS-07 + DFS-02b）。`node scripts/check-structure.mjs` → 通过。
 ---
 
 
-## [Unreleased] - 2026-11-13（Stop hook 漏掉「修好了」：新增无指标完成声明族）
+### 2026-11-13（Stop hook 漏掉「修好了」：新增无指标完成声明族）
 
 > 报告：`docs/research/2026-11-13-vague-claim-detection.md`（含设计取舍、误伤边界、真实语料实测）。
 >
@@ -4286,7 +5859,7 @@ STALE_ONLY 2 / UNKNOWN 1。**真正会被拦的只有 9 条**（NO_EVIDENCE + ST
 
 ---
 
-## [Unreleased] - 2026-11-13（TUI 非 TTY 红测：夹具过时，并揪出列表页不净化外部文本）
+### 2026-11-13（TUI 非 TTY 红测：夹具过时，并揪出列表页不净化外部文本）
 
 > 报告：`docs/research/2026-11-13-tui-test-regression.md`（含因果链、真实数据实测、负向证据）。
 >
@@ -4323,7 +5896,7 @@ STALE_ONLY 2 / UNKNOWN 1。**真正会被拦的只有 9 条**（NO_EVIDENCE + ST
 
 ---
 
-## [Unreleased] - 2026-11-13（一致性审计的 6 条 🔴：用户照文档做会做错决定）
+### 2026-11-13（一致性审计的 6 条 🔴：用户照文档做会做错决定）
 
 > 报告：`docs/research/2026-11-13-dangerous-inconsistencies-fixed.md`。
 > 来源清单：`docs/research/2026-11-13-consistency-audit.md` 的第二部分（🔴 危险档 6 条；
@@ -4381,7 +5954,7 @@ STALE_ONLY 2 / UNKNOWN 1。**真正会被拦的只有 9 条**（NO_EVIDENCE + ST
 
 ---
 
-## [Unreleased] - 2026-11-12（Stop hook 验证闸原型：事前拦截跑通，且推翻了上游文档一条结论）
+### 2026-11-12（Stop hook 验证闸原型：事前拦截跑通，且推翻了上游文档一条结论）
 
 > 报告：`docs/research/2026-11-12-stop-hook-prototype.md`（含真实拦截证据、边界处理、已知限制）。
 > 上游依据：`docs/research/2026-11-11-untapped-capabilities.md` §1。
@@ -4423,7 +5996,7 @@ STALE_ONLY 2 / UNKNOWN 1。**真正会被拦的只有 9 条**（NO_EVIDENCE + ST
 
 ---
 
-## [Unreleased] - 2026-11-11（框架 v2 修订：Mastra 能派活，我们只剩「判活」）
+### 2026-11-11（框架 v2 修订：Mastra 能派活，我们只剩「判活」）
 
 > 文档：`docs/design/2026-11-11-agent-framework-v2.md`（689 行）。
 > 索引：`docs/design/README.md` 增一行（`checkDesignIndex` 要求登记）。
@@ -4475,7 +6048,7 @@ STALE_ONLY 2 / UNKNOWN 1。**真正会被拦的只有 9 条**（NO_EVIDENCE + ST
 
 ---
 
-## [Unreleased] - 2026-11-11（公司架构设计书：三层 + 两个旁挂，12 个角色砍到 2 个）
+### 2026-11-11（公司架构设计书：三层 + 两个旁挂，12 个角色砍到 2 个）
 
 > 文档：`docs/design/2026-11-11-company-architecture.md`（841 行）。
 > 索引：`docs/design/README.md` 增一行（`checkDesignIndex` 要求登记）。
@@ -4510,7 +6083,7 @@ STALE_ONLY 2 / UNKNOWN 1。**真正会被拦的只有 9 条**（NO_EVIDENCE + ST
 
 ---
 
-## [Unreleased] - 2026-11-11（检查表去表头：零值不占行，全绿压成一句）
+### 2026-11-11（检查表去表头：零值不占行，全绿压成一句）
 
 > 报告：`docs/research/2026-11-11-tui-checklist-redesign.md`（含改前改后的真实 `--plain` 输出）。
 > 依据：`docs/research/2026-11-11-claude-status-block-reverse.md`（逆向 Claude Code CLI 2.1.308，
@@ -4582,7 +6155,7 @@ STALE_ONLY 2 / UNKNOWN 1。**真正会被拦的只有 9 条**（NO_EVIDENCE + ST
    我们的 `先修这个` / `d 看证据` 同构，保留。
 
 
-## [Unreleased] - 2026-11-11（需动作老化 + 剪贴板只放能直接发出去的话）
+### 2026-11-11（需动作老化 + 剪贴板只放能直接发出去的话）
 
 > 报告：`docs/research/2026-11-11-tui-stale-and-copy-fix.md`（含实测延迟分布）。
 > 用户实拍两个缺陷：33 天前的问句被判成「需动作」；按 `c` 复制到「回复正文 + 一段元注释」。
@@ -4650,7 +6223,7 @@ STALE_ONLY 2 / UNKNOWN 1。**真正会被拦的只有 9 条**（NO_EVIDENCE + ST
   但若宿主因元数据重写把 `updatedAt` 推到当下（`job-event-time.mjs` 头注释记过 27.8 天的案例），
   老化会偏晚。`scan-sessions.mjs` 的 `eventAt` 更准，但列表行目前传 `idleSec`。**未在本单修。**
 
-## [Unreleased] - 2026-11-10（TUI 主屏重做：布局数学抽离 + 三段分区 + 空状态自证）
+### 2026-11-10（TUI 主屏重做：布局数学抽离 + 三段分区 + 空状态自证）
 
 > 报告：`docs/research/2026-11-10-tui-implementation.md`（含真实 `--plain` 输出）。
 > 规格来源：`docs/design/2026-11-05-tui-redesign-plan.md`（§2.4 草图 / §2.5 字段矩阵 /
@@ -4712,7 +6285,7 @@ STALE_ONLY 2 / UNKNOWN 1。**真正会被拦的只有 9 条**（NO_EVIDENCE + ST
 
 ---
 
-## [Unreleased] - 2026-11-10（时钟注入不彻底 + 跨层去重至今没统一）
+### 2026-11-10（时钟注入不彻底 + 跨层去重至今没统一）
 
 > 报告：`docs/research/2026-11-05-fix-clock-and-crosslayer-dedup.md`（诊断在前一份
 > `2026-11-05-dedup-test-failure.md`）。负向验证：`scripts/verify-bugfix-negatives.mjs`
@@ -4910,7 +6483,7 @@ STALE_ONLY 2 / UNKNOWN 1。**真正会被拦的只有 9 条**（NO_EVIDENCE + ST
 
 ---
 
-## [Unreleased] - 2026-11-09（通知系统三个已确诊缺陷：噪声桶、去重键恒等、`lastSeenAt` 不刷新）
+### 2026-11-09（通知系统三个已确诊缺陷：噪声桶、去重键恒等、`lastSeenAt` 不刷新）
 
 > 用户原话：「先修目前的漏洞」。三个缺陷都已由多个 Agent 独立实测确认，数字是真的。
 > 验收标准先于实现写成：`docs/spec/2026-11-04-notify-fix-acceptance.md`（526 行）。
@@ -4992,7 +6565,7 @@ STALE_ONLY 2 / UNKNOWN 1。**真正会被拦的只有 9 条**（NO_EVIDENCE + ST
 
 ---
 
-## [Unreleased] - 2026-11-03（`verify-claims`：把「AI 说它做完了」做成可运行的判据，并修掉它自己的两处假阴性）
+### 2026-11-03（`verify-claims`：把「AI 说它做完了」做成可运行的判据，并修掉它自己的两处假阴性）
 
 > 新增 `scripts/verify-claims.mjs`（+ `scripts/verify-claims.test.mjs`）：从 transcript 的
 > tool_use/tool_result 里核「完成性断言有没有证据」。实测报告见
@@ -5057,7 +6630,7 @@ STALE_ONLY 2 / UNKNOWN 1。**真正会被拦的只有 9 条**（NO_EVIDENCE + ST
 
 ---
 
-## [Unreleased] - 2026-11-02（ASKED 误报：一个推断信号继承了宿主事实的门禁豁免）
+### 2026-11-02（ASKED 误报：一个推断信号继承了宿主事实的门禁豁免）
 
 > 承接 `docs/research/2026-11-02-false-positive-diagnosis.md` 的根因 B。同一天早上收到第二条
 > 「❓ <project-B> · 问了没答」，而那个问句已经**静默 10.5 小时**，人早在同一项目的另一个会话里
@@ -5440,7 +7013,7 @@ STALE_ONLY 2 / UNKNOWN 1。**真正会被拦的只有 9 条**（NO_EVIDENCE + ST
 
 ---
 
-## [Unreleased] - 2026-10-30（0.2.0 之后已提交的三项 + 欠账）
+### 2026-10-30（0.2.0 之后已提交的三项 + 欠账）
 
 > 以下三项已在 `main` 上提交并通过全套测试，但尚未分配版本号——按项目约定，
 > 等「能扫、能判、能看、能出草稿」闭环后再定版。
@@ -5502,7 +7075,7 @@ STALE_ONLY 2 / UNKNOWN 1。**真正会被拦的只有 9 条**（NO_EVIDENCE + ST
 
 ---
 
-## [Unreleased] - 2026-10-31（回滚之后：说清楚它到底能做什么）
+### 2026-10-31（回滚之后：说清楚它到底能做什么）
 
 > 触发点是一次锐评：**4/10**。核心指控是「四态模型在真实运行里没有产生过一条可用信号」。
 > 我复算了它的关键论据，两条成立、一条被夸大，然后按成立的部分改了代码和全部对外文档。
@@ -6204,7 +7777,7 @@ set it to "accept" to deliver held messages.
 4. **12 个 agent 角色（743 行）中只有 2 个引用 `scan-sessions.mjs`，零个引用 `watch.mjs`** ——
    监控与调度两半仍未接上。锐评指出「970 行设计文档对应 0 行代码」，本阶段没有解决。
 
-## [Unreleased] - 2026-11-02（UIA 驱动桌面版：能读，不能安全写）
+### 2026-11-02（UIA 驱动桌面版：能读，不能安全写）
 
 > 承接 `5c37ba3`（接力探针判定 auto 模式在此宿主上不可建）。既然跨会话通道默认 `hold` 且权限类不可判，
 > 下一假设是「用 Windows UI Automation 直接驱动桌面版窗口」。本阶段把这条路做成**能跑的脚本**并实测其风险。
@@ -6271,7 +7844,7 @@ set it to "accept" to deliver held messages.
 | `[Unreleased]` | 2026-10-30 | `0a1901a`、`fe47496`、`53f27e9` | App 路由 20 条测试；`--recalibrate` 落地 |
 | `[Unreleased]` | 2026-10-31 | `d90a39d` … `585bab1` | 删心跳推断与 STALLED 通知；修双实例争用；README/规格宣称收窄；观察期标准改为可达 |
 
-## 取数方式
+# 取数方式
 
 本文件中所有数字都可用以下命令复算：
 

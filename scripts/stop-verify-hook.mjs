@@ -305,7 +305,10 @@ export function resolveAssistantText(input, records) {
  *  子 agent 的调用不在主时间线上，我们无法确认它发生在最后一次编辑之后。宁可放过，
  *  不可错拦 —— 拦截在这里是「直接阻止用户结束会话」，误报的代价比在报告里标错一格高得多。
  */
-export function decide({ input, records, cwd, project, blockCount = 0, mode = 'off', subagentRecords = null } = {}) {
+export function decide({
+  input, records, cwd, project, blockCount = 0, mode = 'off', subagentRecords = null,
+  truncated = false, windowBytes = null, capBytes = null,
+} = {}) {
   const text = resolveAssistantText(input, records);
   const claims = text ? detectClaims(text) : [];
   const checkable = claims.filter((c) => c.checkable);
@@ -363,9 +366,10 @@ export function decide({ input, records, cwd, project, blockCount = 0, mode = 'o
   }
 
   const index = buildEvidenceIndex(records);
+  const trunc = { truncated: Boolean(truncated), windowBytes, capBytes };
   let blocking = [];
   for (const claim of checkable) {
-    const verdict = verdictFor(claim, records, index);
+    const verdict = verdictFor(claim, records, index, trunc);
     if (BLOCKING_STATUS.includes(verdict.status)) {
       blocking.push({ claim, verdict });
     }
@@ -381,7 +385,7 @@ export function decide({ input, records, cwd, project, blockCount = 0, mode = 'o
     const stillBlocking = [];
     const seenInSubagents = [];
     for (const b of blocking) {
-      const subVerdict = verdictFor(b.claim, subagentRecords, subIndex);
+      const subVerdict = verdictFor(b.claim, subagentRecords, subIndex, { truncated: false });
       if (subVerdict.status === 'SUPPORTED') {
         seenInSubagents.push({ family: b.claim.family, quote: b.claim.quote });
       } else {
@@ -418,8 +422,21 @@ export function decide({ input, records, cwd, project, blockCount = 0, mode = 'o
   };
 }
 
-/** 单条断言的证据判定。抽出来是为了主 transcript 与子 agent 用同一套逻辑。 */
-function verdictFor(claim, records, index) {
+/** 单条断言的证据判定。抽出来是为了主 transcript 与子 agent 用同一套逻辑。
+ *
+ *  ## `truncated` 的接线（`DF-055`）
+ *
+ *  修前这里硬编码 `truncated: false`，后果是：`loadRecords()` 的 8 MB 有界回溯
+ *  明明返回了 `truncated: true`，判定照样在 reason 里写「整个文件范围内没有任何
+ *  X 调用」—— 而它只读了尾部。**陈述失实**，不是精度问题。
+ *
+ *  但**不能**直接透传成 `classifyEvidence` 的默认口径。`DF-108` 用 70 份 >8MB 的
+ *  截断会话做过对照实验：透传后 `truncated ? UNKNOWN : NO_EVIDENCE` 生效，
+ *  3 条本该 block 的真实会话变成 allow（UNKNOWN 不在 `BLOCKING_STATUS` 里），
+ *  而那 3 条按整文件全读核对下来**真的没有证据**。把「措辞错」修成「漏判」
+ *  是本仓最反对的形态 —— 所以走 `truncatedPolicy: 'no-evidence'`：
+ *  档位与拦截力完全不变，只有「整个文件范围内」这句被换成窗口口径。 */
+function verdictFor(claim, records, index, trunc = {}) {
   const evidence = findEvidence(records, claim);
   if (claim.family === 'artifact-hash') {
     const h = (String(claim.quote || '').match(/\b[0-9a-f]{7,40}\b/i) || [])[0];
@@ -428,7 +445,13 @@ function verdictFor(claim, records, index) {
       ? index.resultTexts.filter((r) => r.text.includes(h)).map((r) => r.index)
       : [];
   }
-  return classifyEvidence({ claim, evidence, truncated: false, records });
+  return classifyEvidence({
+    claim, evidence, records,
+    truncated: Boolean(trunc && trunc.truncated),
+    truncatedPolicy: 'no-evidence',
+    windowBytes: (trunc && trunc.windowBytes) ?? null,
+    capBytes: (trunc && trunc.capBytes) ?? null,
+  });
 }
 
 /** 在 reason 末尾补一句「哪几条在子 agent 里看到了旁证」。 */
@@ -475,8 +498,12 @@ export function buildReason({ blocking = [], project = null, blockCount = 0, mod
     const quote = String((b.claim && b.claim.quote) || '').trim();
     const fam = (b.claim && b.claim.family) || '';
     const status = b.verdict && b.verdict.status;
+    // 窗口被截断时，连档位标签也要带窗口口径（`DF-055`）——上面那句 reason 已经
+    // 说了「只回溯了尾部」，这里若还写「本会话里找不到」，两句话互相拆台。
+    const windowLimited = Boolean(b.verdict && b.verdict.windowLimited);
+    const label = windowLimited ? '本次读到的窗口里找不到对应证据' : (STATUS_LABEL[status] || status);
     lines.push('· 你写的是：「' + quote + '」');
-    lines.push('  ' + familyName(fam) + ' —— ' + (STATUS_LABEL[status] || status)
+    lines.push('  ' + familyName(fam) + ' —— ' + label
       + '（' + String((b.verdict && b.verdict.reason) || '').replace(/\n/g, ' ') + '）');
   }
   lines.push('');
@@ -638,14 +665,25 @@ export function resetBlockCount(sessionId, { env = process.env } = {}) {
   } catch { /* ignore */ }
 }
 
-/** 读 transcript 的有界回溯。读不到就返回空 —— 上层按「没有可核对断言」放行。 */
+/** 读 transcript 的有界回溯。读不到就返回空 —— 上层按「没有可核对断言」放行。
+ *
+ *  `truncated` / `windowBytes` / `capBytes` 一路带到 `decide()`：`truncated`
+ *  决定措辞口径（`DF-055`），后两个让 reason 里能说出「读了尾部几 MB、上限几 MB」，
+ *  而不是含糊的「一段」。 */
 export function loadRecords(transcriptPath, { backtrackMB = DEFAULT_BACKTRACK_MB } = {}) {
-  if (!transcriptPath) return { records: [], truncated: false, bytesRead: 0 };
+  const capBytes = backtrackMB * 1024 * 1024;
+  if (!transcriptPath) return { records: [], truncated: false, bytesRead: 0, windowBytes: 0, capBytes };
   try {
-    const back = readBack(transcriptPath, { steps: [backtrackMB * 1024 * 1024] });
-    return { records: back.records, truncated: Boolean(back.truncated), bytesRead: back.bytesRead };
+    const back = readBack(transcriptPath, { steps: [capBytes] });
+    return {
+      records: back.records,
+      truncated: Boolean(back.truncated),
+      bytesRead: back.bytesRead,
+      windowBytes: back.windowBytes,
+      capBytes,
+    };
   } catch {
-    return { records: [], truncated: false, bytesRead: 0 };
+    return { records: [], truncated: false, bytesRead: 0, windowBytes: 0, capBytes };
   }
 }
 
@@ -990,8 +1028,11 @@ export function runHook({ input, env = process.env, nowMs = Date.now(), sampleLo
     }
 
     // 先只看主 transcript。只有它说要拦时，才花钱读子 agent —— 见 decide 的注释。
+    // 截断信息（`DF-055`）必须一起带进去：没带的话，8 MB 窗口外那部分会被
+    // reason 说成「整个文件范围内没有」。
     const firstPass = decide({
       input: i, records: loaded.records, cwd: i.cwd, project, blockCount: prevCount, mode,
+      truncated: loaded.truncated, windowBytes: loaded.windowBytes, capBytes: loaded.capBytes,
     });
     let subagentRecords = null;
     d = firstPass;
@@ -1001,6 +1042,7 @@ export function runHook({ input, env = process.env, nowMs = Date.now(), sampleLo
         d = decide({
           input: i, records: loaded.records, cwd: i.cwd, project,
           blockCount: prevCount, mode, subagentRecords,
+          truncated: loaded.truncated, windowBytes: loaded.windowBytes, capBytes: loaded.capBytes,
         });
       }
     }

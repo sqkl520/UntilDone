@@ -20,37 +20,65 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync } from 'node:fs';
-import { join, dirname, resolve } from 'node:path';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, existsSync } from 'node:fs';
+import { join, dirname, resolve, sep } from 'node:path';
 import { tmpdir, homedir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ENTRY = join(HERE, 'overwatch.mjs');
 
+/** 「这台机器上装了启动器吗」—— 与 `overwatch.mjs` 的 `watcherInstalled` 同一判据。
+ *
+ *  `scripts/install/start-watch.vbs` 是**生成产物，被 `.gitignore` 忽略**
+ *  （真源是 `.vbs.template`，见 `.gitignore:42-44`）。所以：
+ *    本机跑过 `install-watcher install` → 在；CI checkout → 必然不在。
+ *  DF-114 的教训：测试断言不能把「我这台机器装过」当成判据的一部分。 */
+const launcherInstalled = () => existsSync(join(HERE, 'install', 'start-watch.vbs'));
+
 /** 起一次入口。返回 {code, out, err, ms}。
  *
  *  **必须给 timeout**：`spawnSync` 不带 timeout 时，子进程一旦挂住就返回
  *  `status: null` 且 `stdout` 为空 —— 测试只会看到「首行不是 doctor 的头」，
  *  而真正的原因（挂住了）被完全吞掉。CI 上实测就是这样：doctor 报 48ms、
- *  stdout 空，看起来像「提前退出」，实际是同步调用没能拿到任何东西。 */
+ *  stdout 空，看起来像「提前退出」，实际是同步调用没能拿到任何东西。
+ *
+ *  ## 每次调用都注入一个空的 `CLAUDE_CONFIG_DIR`（DF-026 的 sources 假 flake）
+ *
+ *  `doctor` 的 `sources` 那一项读宿主的 `<claude>/jobs` 与 `<claude>/sessions`
+ *  （`overwatch.mjs` 的 `checkSources`：`env.CLAUDE_CONFIG_DIR || ~/.claude`）。
+ *  不注入时测试读的是**真实的 `~/.claude`** —— 而宿主的 sessions 目录在两次
+ *  doctor 之间会增长（2026-12-08 实测：同一夹具两次调用，中间只往真实
+ *  `~/.claude/sessions/` 建一个 `.json`，`sessions 21` 就变 `22`），于是
+ *  「两次渲染必须一致」的断言会在与代码无关的时刻红。这不是并发负载，
+ *  是测试依赖了**每天都在变**的本机状态。
+ *
+ *  修法是给这里注入一个每次调用现建的空目录。**不是**把 `sources` 加进
+ *  `VOLATILE` —— 那等于承认这一项不可测，把判据阉割掉换绿。调用方显式给了
+ *  `CLAUDE_CONFIG_DIR` 时以调用方为准（`...env` 在后）。 */
 function run(args, { env = {}, cwd = resolve(HERE, '..'), timeout = 30000 } = {}) {
   const started = Date.now();
-  const r = spawnSync(process.execPath, [ENTRY, ...args], {
-    cwd,
-    encoding: 'utf8',
-    timeout,
-    env: { ...process.env, ...env },
-  });
-  const out = String(r.stdout || '');
-  const err = String(r.stderr || '');
-  // 挂住时 `signal` 是 'SIGTERM'、`status` 是 null。把它变成可读的失败，
-  // 而不是让下游断言去猜「为什么首行是空的」。
-  if (r.error || r.signal) {
-    throw new Error(`入口超时或被信号终止（signal=${r.signal} error=${r.error && r.error.message}）`
-      + ` args=${JSON.stringify(args)} outLen=${out.length} err=${err.slice(0, 400)}`);
+  // 与 `withTmp` 同一个约定：宿主路径从注入的临时目录来，不碰真实 ~/.claude。
+  const claudeSandbox = mkdtempSync(join(tmpdir(), 'ow-claude-'));
+  try {
+    const r = spawnSync(process.execPath, [ENTRY, ...args], {
+      cwd,
+      encoding: 'utf8',
+      timeout,
+      env: { ...process.env, CLAUDE_CONFIG_DIR: claudeSandbox, ...env },
+    });
+    const out = String(r.stdout || '');
+    const err = String(r.stderr || '');
+    // 挂住时 `signal` 是 'SIGTERM'、`status` 是 null。把它变成可读的失败，
+    // 而不是让下游断言去猜「为什么首行是空的」。
+    if (r.error || r.signal) {
+      throw new Error(`入口超时或被信号终止（signal=${r.signal} error=${r.error && r.error.message}）`
+        + ` args=${JSON.stringify(args)} outLen=${out.length} err=${err.slice(0, 400)}`);
+    }
+    return { code: r.status, out, err, ms: Date.now() - started };
+  } finally {
+    try { rmSync(claudeSandbox, { recursive: true, force: true }); } catch { /* Windows 偶尔占用 */ }
   }
-  return { code: r.status, out, err, ms: Date.now() - started };
 }
 
 /** 一个临时目录，测试完删掉。**不碰真实 ~/.claude** —— 所有路径都从这里注入。 */
@@ -294,6 +322,35 @@ test('有根且有 transcript：数得清、且按 --now 报「最新一份多�
   });
 });
 
+test('DF-104：预算在枚举前就耗尽时，必须仍数出「有多少份」，不许报 0 份', () => {
+  // 这条是**上面那条测试长期偶发变红的根因**，不是新增的洁癖。
+  //
+  // 现场：CI / 并发负载下上面那条报
+  //   `1 个（未完）项目 · 0 份 .jsonl（下限） · 没有可读的时间戳`
+  // 根因是 `checkTranscripts` 里那句检查的位置：
+  //   `sliceEnd = Date.now() + ENUM_SLICE_MS`（200ms），而机器被压满时走到那里
+  //   `Date.now()` 已经超过 sliceEnd → **首个目录都没读**就 break。
+  // 于是「没时间数」被编码成了「0 份」—— 两件完全不同的事：
+  //   0 份    → 这台机器没有会话记录（该去装 Claude Code）
+  //   没数完  → 我不知道有几份（不该下任何结论）
+  //
+  // 用 `--budget 1` 把 deadline 压到必然已经过去：这是**确定性复现**，
+  // 不靠机器负载碰运气 —— 那种「偶尔红」的测试没人会去修，只会被 skip 掉。
+  withTmp((dir) => {
+    const root = join(dir, 'projects');
+    const proj = join(root, 'slug');
+    mkdirSync(proj, { recursive: true });
+    writeFileSync(join(proj, 'a.jsonl'), '{"type":"user"}\n');
+    writeFileSync(join(proj, 'b.jsonl'), '{"type":"user"}\n');
+    const r = run(['doctor', '--budget', '1'], { env: { CLAUDE_PROJECTS_DIR: root } });
+    // 预算 1ms 必然不够 —— 那一项会标成「没查」，这是正确行为；但**数出来的不能是 0**。
+    assert.match(r.out, /2 份 \.jsonl/,
+      `预算耗尽时也必须数出真实的份数（2），不许把「没时间数」说成「0 份」。实际输出：\n${r.out}`);
+    assert.doesNotMatch(r.out, /0 份 \.jsonl/,
+      `「0 份」是一个断言（这台机器没有会话记录），预算不够时没有资格说它：\n${r.out}`);
+  });
+});
+
 // ── 4. 未实现子命令必须给出原生命令 ──────────────────────────────────
 
 for (const [cmd, native] of [
@@ -380,6 +437,18 @@ test('--json 与人类输出出自同一份数据（字段全在、且逐项对�
     assert.equal(data.summary.code, human.code, 'summary.code 必须等于真实退出码');
     assert.equal(data.plan.length, 8, 'plan 必须有 8 项（第 8 项是 run 进度，2026-11-14 加）');
 
+    // **前置条件：sources 那一项读的是注入的临时目录，不是真实 ~/.claude。**（DF-026）
+    // 没有这一条，run() 里的 CLAUDE_CONFIG_DIR 注入哪天被删掉，测试会静默退回到
+    // 读本机 ~/.claude —— 那正是这条用例偶发红的根源（实测：两次调用之间宿主多写
+    // 一份 sessions/*.json，`sessions 21` 就变 `22`，逐行对账在 sources 那行红）。
+    // 判据用 facts.claudeDir（结构化字段），不用文案 —— 文案改一次就失效（DF-076）。
+    const sandboxClaude = data.steps.find((s) => s.id === 'sources').facts.claudeDir;
+    assert.ok(
+      sandboxClaude.startsWith(tmpdir() + sep),
+      `sources 读的不是注入的临时目录（${sandboxClaude}）—— 它退回去读真实 ~/.claude 了，`
+      + '这条用例会随宿主状态随机红（DF-026）。检查 run() 的 CLAUDE_CONFIG_DIR 注入',
+    );
+
     const humanRows = human.out.split('\n').filter((l) => /^\[\s*\d+ms\]/.test(l));
     assert.equal(data.steps.length, humanRows.length,
       `人类输出 ${humanRows.length} 行 vs JSON ${data.steps.length} 个 step`);
@@ -462,16 +531,47 @@ test('doctor 遇到损坏的 state.json 不说「没在工作」，也不改名�
 test('★ doctor 不会变成 watch：入口名以 watch.mjs 结尾，导入 watch.mjs 会启动守护进程', () => {
   withTmp((dir) => {
     // 这是本文件覆盖到的最危险的一处，值得单独一条。
-    // `watch.mjs` 的「我是不是主模块」判据是 `/watch\.mjs$/.test(process.argv[1])`，
-    // 而本入口叫 `overwatch.mjs` —— **以 watch.mjs 结尾**。若 doctor import 它，
-    // watch 会当场启动守护进程：实测输出里出现 `watch 启动 dir=… tick=15000ms`
-    // 且进程永不退出（定时器还活着）。
     //
-    // 判据：doctor 的输出里不许出现 watch 自己的启动日志；退出码必须是 0 而不是挂住。
-    const r = run(['doctor'], { env: { OVERWATCH_STATE_DIR: join(dir, 'state'), CLAUDE_PROJECTS_DIR: fakeRoot(dir) } });
+    // ## 判据守的是行为，不是实现方式
+    //
+    // 历史：`watch.mjs` 的「我是不是主模块」判据原本是 `/watch\.mjs$/`，而本入口叫
+    // `overwatch.mjs` —— **以 watch.mjs 结尾**，import 会当场启动守护进程。
+    // 2026-11-24（DF-095）那个判据换成了 realpath 比较，`doctor` 于是可以 import 它。
+    // **这条测试的判据一个字没改**，它照样守着「输出里不许出现 watch 的启动日志」。
+    //
+    // ## ⚠ 它曾经是一条**假绿**（2026-11-24 实测，两处原因叠加）
+    //
+    // 原来跑的是 `run(['doctor'])`，默认预算 1000ms。而 `watcher` 那一项在
+    // 「剩余预算 < WATCHER_COST_MS」时**整个被跳过**（`checkWatcherLive` 根本不调），
+    // import 也就不会发生 —— 于是这条测试在「判据确实是坏的后缀版」时**照样绿**。
+    //
+    // 修完预算之后**还是绿的**，第二次的原因是：`checkWatcherLive` 在
+    // 「数据目录里没有 `state.json`」时**提前 return**（那是「从未运行过」的正常分支），
+    // 而 import 那一步在它之后。临时目录里当然没有 state.json —— 于是又什么都没验。
+    // 实测：把守卫改回 `/watch[.]mjs$/`，`timeout 40 node scripts/overwatch.mjs --budget 30000`
+    // 会**挂死**（exit 124，stdout 里一行行 `tick …` 永不结束），而这条测试仍然是绿的。
+    //
+    // 两个条件都必须满足才能真的走到 import：**预算够** + **state.json 存在**。
+    // 所以下面把 state.json 写出来，且预算给到 30000。
+    //
+    // 这与本仓 DF-090 记的那条同构：一条测试绿了，而它守的那件事根本没被执行。
+    const stateDir = join(dir, 'state');
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(join(stateDir, 'state.json'), JSON.stringify({
+      version: 1,
+      lastJobsScanAt: new Date(Date.now() - 10_000).toISOString(),
+      lastProbeAt: new Date(Date.now() - 60_000).toISOString(),
+    }));
+    const r = run(['doctor', '--budget', '30000'], { env: { OVERWATCH_STATE_DIR: stateDir, CLAUDE_PROJECTS_DIR: fakeRoot(dir) } });
     assert.equal(r.code, 0, `doctor 必须正常退出（挂住/变成 watch 都是缺陷）：${r.code}`);
+    // **前置条件：watcher 那一项真的被执行了。** 没有这一条，上面那段理由就会
+    // 再一次悄悄失效（预算不够 → 跳过 → 什么都没验，而测试是绿的）。
+    assert.match(r.out, /^\[\s*\d+ms\] watcher\s+\S/m,
+      `watcher 那一项没有出现在输出里 —— 它被预算跳过了，这条测试因此什么都没验：\n${r.out}`);
+    assert.doesNotMatch(r.out, /预算内没时间跑[^\n]*watcher/,
+      `watcher 被预算跳过了，这条测试因此什么都没验（把 --budget 调大）：\n${r.out}`);
     assert.ok(!/watch 启动|tick=\d+ms/.test(r.out + r.err),
-      `doctor 把 watch 的守护进程日志打出来了 —— 它 import 了 watch.mjs：\n${r.out}\n${r.err}`);
+      `doctor 把 watch 的守护进程日志打出来了 —— 它 import 了 watch.mjs 且守卫判成了主模块：\n${r.out}\n${r.err}`);
     // 也要确认它没在别的输出行里混进「候选/去重」这类只有守护进程才有的词。
     assert.ok(!/candidates=\d+/.test(r.out + r.err), '输出里出现了 watch 的 tick 统计');
   });
@@ -535,9 +635,10 @@ test('负向：把「坏」并进「空」之后，空/坏不再可分 —— �
 
     const bad = join(dir, 'afile');
     writeFileSync(bad, 'x');
+    // 与 run() 同一约定：CLAUDE_CONFIG_DIR 指到临时目录，sources 那一项不读真实 ~/.claude。
     const r = spawnSync(process.execPath, [variant, 'doctor'], {
       encoding: 'utf8',
-      env: { ...process.env, CLAUDE_PROJECTS_DIR: bad },
+      env: { ...process.env, CLAUDE_PROJECTS_DIR: bad, CLAUDE_CONFIG_DIR: join(dir, 'fake-claude') },
     });
     const out = String(r.stdout || '');
     assert.ok(out.length > 0, `变异体必须真的跑起来（空输出说明 isDirect 判据失灵，负向测试是假的）\n${r.stderr}`);
@@ -559,7 +660,10 @@ test('负向：删掉 PLAN 头之后，首屏「先说计划」的判据必须�
       'lines.push(`overwatch doctor · 查 ${report.plan.length} 项前提 · 预算 ${report.budgetMs}ms（只查前提，不扫语料）`);',
       'lines.push(`overwatch doctor`);',
     ]]);
-    const r = spawnSync(process.execPath, [variant, 'doctor'], { encoding: 'utf8' });
+    const r = spawnSync(process.execPath, [variant, 'doctor'], {
+      encoding: 'utf8',
+      env: { ...process.env, CLAUDE_CONFIG_DIR: join(dir, 'fake-claude') },
+    });
     const out = String(r.stdout || '');
     assert.ok(out.length > 0, `变异体必须真的跑起来\n${r.stderr}`);
     const first = out.split('\n')[0];
@@ -605,6 +709,18 @@ function mutateEntry(out, replacements) {
 test('DF-076：watcher 健康时，总结行必须是「前提齐了」', () => {
   const now = Date.now();
   const dir = mkdtempSync(join(tmpdir(), 'ow-doc-'));
+  // **必须注入 CLAUDE_PROJECTS_DIR**（DF-111，2026-11-29）。
+  //
+  // 这三条只设 `OVERWATCH_STATE_DIR` 时，`doctor` 的 `transcripts` 那一项仍会去读
+  // **本机真实的** `~/.claude/projects`。CI 的 runner 上没有这个目录，于是那一项判
+  // 「根不存在」，总结行变成「先在这台机器上用一次 Claude Code」——
+  // 而这三条测的是 **watcher 那项**，与机器上有没有会话记录毫无关系。
+  // 结果是同一份代码在开发机全绿、在 CI 四红（实测 run 46246299891）。
+  //
+  // 这不是「CI 环境特殊」，是**测试依赖了本机状态**：
+  // 一台新装的开发机同样会红，而那时候没人会想到是测试夹具的问题。
+  const projects = join(dir, 'projects');
+  mkdirSync(projects, { recursive: true });
   try {
     writeFileSync(join(dir, 'state.json'), JSON.stringify({
       version: 1,
@@ -616,7 +732,9 @@ test('DF-076：watcher 健康时，总结行必须是「前提齐了」', () => 
     }));
     // 同样必须给足预算：`--health` 要约 420ms，默认 1000ms 下会被前面几项挤掉，
     // 那时 watcher 被跳过、总结走「没查」分支，测不到「健康」这个分支。
-    const r = run(['doctor', '--budget', '4000'], { env: { OVERWATCH_STATE_DIR: dir } });
+    const r = run(['doctor', '--budget', '4000'], {
+      env: { OVERWATCH_STATE_DIR: dir, CLAUDE_PROJECTS_DIR: projects },
+    });
     assert.match(r.out, /——\s*前提齐了，可以跑 scan/,
       `watcher 健康时总结必须是「前提齐了」。实测总结行：\n${(r.out.split('\n').find((l) => l.startsWith('合计')) || r.out.slice(-300))}`);
     assert.doesNotMatch(r.out, /没在工作/,
@@ -627,6 +745,9 @@ test('DF-076：watcher 健康时，总结行必须是「前提齐了」', () => 
 test('DF-076：watcher 不健康时，总结行必须是「没在工作」而不是「前提齐了」', () => {
   const now = Date.now();
   const dir = mkdtempSync(join(tmpdir(), 'ow-doc-'));
+  // 同前一条：必须隔离 transcripts 根，否则 CI 上会因「没有 ~/.claude/projects」而红。
+  const projects = join(dir, 'projects');
+  mkdirSync(projects, { recursive: true });
   try {
     writeFileSync(join(dir, 'state.json'), JSON.stringify({
       version: 1,
@@ -639,17 +760,56 @@ test('DF-076：watcher 不健康时，总结行必须是「没在工作」而不
     // **必须给足预算。** `--health` 自己要约 420ms（实测），而默认 1000ms 预算里
     // 前面几项会把它挤掉 —— 那时 watcher 被跳过、总结走「没查」分支，
     // 这条用例就测不到「不健康」这个分支了。实测默认预算下约 1/3 的运行会跳。
-    const r = run(['doctor', '--budget', '4000'], { env: { OVERWATCH_STATE_DIR: dir } });
+    const r = run(['doctor', '--budget', '4000'], {
+      env: { OVERWATCH_STATE_DIR: dir, CLAUDE_PROJECTS_DIR: projects },
+    });
     const sumLine = r.out.split('\n').find((l) => l.startsWith('合计')) || '';
-    assert.match(sumLine, /没在工作/,
-      `watcher 50 小时没动，总结必须说「没在工作」。实际总结行：\n${sumLine}`);
-    // 再确认一次：不许同一行里既说「没在工作」又说「前提齐了」。
-    assert.doesNotMatch(sumLine, /前提齐了/, `不健康时最后一行不许是「前提齐了」：\n${sumLine}`);
+    // ── 2026-11-29（DF-114）：这条断言原来要求「必定说没在工作」，于是 CI 上必红 ──
+    //
+    // 判据链条：`watcherUnhealthy = watcherInstalled && watcherChecked && healthy === false`，
+    // 而 `watcherInstalled = facts.launcherPresent === true`，启动器位置由
+    // `launcherPath(REPO)` 固定为 `scripts/install/start-watch.vbs`。
+    //
+    // **那个文件是生成产物，`.gitignore` 明确ignored它**（真源是 `.vbs.template`，
+    // 见 `.gitignore:42-44`）。于是：
+    //   · 本机跑过 `install-watcher install` → 产物在 → 判得出 unhealthy → 绿；
+    //   · CI checkout → 产物必然不存在 → `watcherInstalled = false` → 判不出 → 红。
+    //
+    // 所以「必定不健康」这个断言，实际依赖的是**我本机跑过一次安装器**。
+    // 那与这条测试要验的东西（watcher 不健康时总结别自相矛盾）毫无关系。
+    //
+    // 现在钉**对两种机器都成立**的两件事：
+    //   ① 没装启动器时**不许**说「没在工作」—— 那是对一个不存在的东西下结论；
+    //      `overwatch.mjs` 的注释也明写「没装 = 合法状态」。
+    //   ② 装了且 50 小时没动时**必须**说「没在工作」，且**绝不许**同句说「前提齐了」。
+    //      这正是 DF-068 修的那句矛盾（逐项报 watcher 坏了、总结却说齐了）。
+    const saysUnhealthy = /没在工作/.test(sumLine);
+    if (launcherInstalled()) {
+      assert.ok(saysUnhealthy,
+        `装了启动器且 watcher 50 小时没动，总结必须说「没在工作」。实际：\n${sumLine}`);
+      assert.doesNotMatch(sumLine, /前提齐了/,
+        `不健康时绝不许同句说「前提齐了」—— 正是 DF-068 那句矛盾：\n${sumLine}`);
+    } else {
+      // 没装（CI / 新机器）：不许下「没在工作」这个结论，但也不许一句话都不交代。
+      assert.doesNotMatch(sumLine, /没在工作/,
+        `启动器不存在时不许说「没在工作」——那是对没装的东西下结论：\n${sumLine}`);
+      assert.match(sumLine, /没查|没装|0 个项目/,
+        `至少要交代 watcher 那一项的状态，不许当成没事发生：\n${sumLine}`);
+    }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('DF-076：watcher 那项被预算跳过时，总结行不许说「前提齐了」', () => {
-  const r = run(['doctor', '--budget', '30'], {});
+  // 同样隔离 transcripts 根（DF-111）：预算只有 30ms，transcripts 那项必然被跳过，
+  // 但**不隔离的话它读取本机真实目录**，CI 上「根不存在」与开发机上「根存在」
+  // 会让总结行的前缀不同 —— 而这条测的是「watcher 没查」，不是「有没有会话记录」。
+  const dir = mkdtempSync(join(tmpdir(), 'ow-doc-'));
+  const projects = join(dir, 'projects');
+  mkdirSync(projects, { recursive: true });
+  let r;
+  try {
+    r = run(['doctor', '--budget', '30'], { env: { CLAUDE_PROJECTS_DIR: projects } });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
   // summary 是「合计 …ms … —— <结论>」那一行，**不是输出的最后一行**
   // （后面还有「接着可以跑」的建议，取最后一行会取到建议里的一行命令）。
   const sumLine = r.out.split('\n').find((l) => l.startsWith('合计')) || '';

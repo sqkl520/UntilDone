@@ -21,11 +21,12 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { scanClaimedNumbers } from './check-claimed-numbers.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = join(HERE, '..');
@@ -68,6 +69,7 @@ function fixture() {
     },
   });
   syncTestCount(dir);
+  syncClaimedNumbers(dir);
   return dir;
 }
 
@@ -126,12 +128,24 @@ function syncTestCount(dir) {
   const sites = [
     ['README.md', /（(\d+)\s*条回归测试/g],
     ['CLAUDE.md', /全量回归测试（(\d+)\s*条/g],
-    ['docs/GUIDE.md', /(\d+)\s*项全绿/g],
+    // **这里的正则必须与 `check-structure.mjs` 的 `TALLY_SITES` 同形。**
+    // 2026-11-24 实测：GUIDE 那处的口径从「N 项全绿」改成了「N 条已注册」
+    // （DF-090：旧正则的形状在逼文档断言执行结果），而本文件仍匹配旧串 →
+    // 「未改动的副本应当绿」这条对照用例红了，报的却是「文档数字对不上」。
+    // 判据漂移的表现是「对照组变红」，而红的那句话指向的是别人的错 —— 这正是
+    // 本仓反复记的那类「判据自己错、报出来的却是被判断对象」。
+    ['docs/GUIDE.md', /(\d+)\s*条已注册/g],
     ['.github/workflows/validate.yml', /全部回归测试（(\d+)\s*条/g],
     // README 的徽章与正文各有一处，两个正则都覆盖。
     // 徽章不带 `passing` 字样：本仓有 2 条按平台 skip 的用例，写 `passing` 会把
     // 「注册 1908 条」说成「1908 条通过」，而 `ℹ pass` 少于它。
     ['README.md', /regression%20tests-(\d+)/g],
+    // README-EN 是同一份 README 的英译，TALLY_SITES（DF-103）里有它的徽章与
+    // 正文两处。本清单曾只抄了中文侧 —— 副本里英文文档停在旧数，对照组红在
+    // 「文档数字对不上」。清单不同形，对照组就替别人背锅：加 TALLY_SITES 的新
+    // 条目时，这里必须同改。
+    ['README-EN.md', /regression%20tests-(\d+)/g],
+    ['README-EN.md', /\((\d+)\s*regression tests;/g],
   ];
   for (const [rel, re] of sites) {
     const p = join(dir, rel);
@@ -144,6 +158,61 @@ function syncTestCount(dir) {
   // 那一行仍然有效（N 与文档里的数字才是不一致的那两方），但**不能**拿它当
   // 「门是绿的」的证据 —— 那次运行的结论就是「数字对不上」。
   return first;
+}
+
+/** 让副本里的「论据数字对账」（claimedNumbers）与副本自身一致。
+ *
+ *  ## 为什么 `syncTestCount()` 不再够用
+ *
+ *  `checkTestCount()` 只对账「N 条回归测试」这一个数；DF-109 的 claimedNumbers
+ *  检查又绑了三组**数目录数出来的**量：`+ N 个测试文件` / `N 个生产脚本` /
+ *  `N 份角色定义`。副本与工作树的 scripts/ 内容天然不同（本文件自己就是多出来的
+ *  测试文件），README 声明的数字必然漂 —— 对照组红在「testFiles = 58，实际 61」，
+ *  与元检查毫无关系（2026-12-10 实测 6 条）。
+ *
+ *  与 `syncTestCount()` 同一个原则：**让副本自己说真话**，而不是把本仓 README
+ *  改成永远要跟着改的假话。做法是直接 import `scanClaimedNumbers` 对副本跑一遍，
+ *  拿 `failures` 里的 `actual` 逐条改写副本文档的声明值。`unavailable` / `misses`
+ *  不动 —— 前者是「判不了」（与文档无关），后者改数值救不了措辞。
+ *
+ *  只处理 `testFiles` / `scripts` / `roles` 三组纯计数：findings / stopHook 的
+ *  数据源在 `tasks/` 下，副本与工作树同源（`tasks/dev-findings.md` 被整仓复制、
+ *  `tasks/runs` 被排除），此刻本来就一致；真漂了会在对照组红出来，再按同一
+ *  原则处理。 */
+function syncClaimedNumbers(dir) {
+  const r = scanClaimedNumbers(dir);
+  const byFile = new Map();
+  for (const f of r.failures) {
+    if (!['testFiles', 'scripts', 'roles'].includes(f.field)) continue;
+    if (!byFile.has(f.file)) byFile.set(f.file, []);
+    byFile.get(f.file).push(f);
+  }
+  for (const [file, items] of byFile) {
+    const p = join(dir, file);
+    if (!existsSync(p)) continue;
+    let text = readFileSync(p, 'utf8');
+    // 逐 id 的替换表：每个 id 对应它声明所在句子的独特形状。
+    // 按句子形状替换而不是按裸数字替换 —— 后者会误伤同页别的数字。
+    const REPLACEMENTS = {
+      'test-files-readme-size': (t, actual) => t.replace(/\+ (\d+) 个测试文件/, `+ ${actual} 个测试文件`),
+      'test-files-readme-progress': (t, actual) => t.replace(/· (\d+) 个测试文件 ·/, `· ${actual} 个测试文件 ·`),
+      'test-files-readme-run': (t, actual) => t.replace(/全量回归：(\d+) 个文件/, `全量回归：${actual} 个文件`),
+      'test-files-en-size': (t, actual) => t.replace(/\+ (\d+) test files/, `+ ${actual} test files`),
+      'test-files-en-progress': (t, actual) => t.replace(/· (\d+) test files ·/, `· ${actual} test files ·`),
+      'test-files-en-run': (t, actual) => t.replace(/full regression: (\d+) files/, `full regression: ${actual} files`),
+      'scripts-readme': (t, actual) => t.replace(/(\d+) 个生产脚本/, `${actual} 个生产脚本`),
+      'scripts-en': (t, actual) => t.replace(/(\d+) production scripts/g, `${actual} production scripts`),
+      'roles-readme': (t, actual) => t.replace(/(\d+) 份角色定义/, `${actual} 份角色定义`),
+      'roles-en': (t, actual) => t.replace(/(\d+) role definitions/g, `${actual} role definitions`),
+    };
+    let next = text;
+    for (const f of items) {
+      const fn = REPLACEMENTS[f.id];
+      if (!fn) throw new Error(`副本里 "${f.id}" 的数字漂了，但本函数没有它的替换形状 —— 加进 REPLACEMENTS`);
+      next = fn(next, f.actual);
+    }
+    if (next !== text) writeFileSync(p, next);
+  }
 }
 
 const GATE = join('scripts', 'check-structure.mjs');
@@ -220,10 +289,22 @@ test('元检查 · 表行还在但调用被跳过 → 门必须红（真删 disp
     // 这是决定性实验的更隐蔽形态：`CHECKS` 表完整，只有运行循环里不再调它。
     // 只对 `CHECKS` ↔ `ran` 的元检查**抓不到**「表行被删」那一半，
     // 所以两个用例都要有 —— 它们守的是元检查的两条不同的腿。
+    //
+    // ## 锚点为什么是 `CURRENT_CHECK = name;` 而不是 `fn();`
+    //
+    // 2026-11-24（DF-051）：运行循环加了适用域过滤，`fn()` 前面多了
+    // `if (PRODUCT_REPO === false && domain === 'product') { … continue; }`。
+    // 原锚点 `if (disabled.has(name)) continue;\n  fn();` 因此匹配不到，本用例
+    // 以「前提失效」的形式红了 —— 那是**夹具的失败长得像被测代码的失败**（本文件
+    // 自己在别处记过这个坑）。
+    //
+    // 现在锚在**每一轮都必须执行的那一行**（`CURRENT_CHECK = name;`）：它与域过滤
+    // 无关，只要循环还在跑就一定在。注射点选 `continue` 之后、`fn()` 之前，
+    // 于是「表行还在、只是这一条不跑」这个形态被精确复现。
     const before = readGate(dir);
-    const anchor = 'for (const [name, fn] of CHECKS) {\n  if (disabled.has(name)) continue;\n  fn();';
+    const anchor = '  CURRENT_CHECK = name;\n  fn();';
     const after = before.replace(anchor,
-      'for (const [name, fn] of CHECKS) {\n  if (disabled.has(name)) continue;\n  if (name === \'ledger\') continue;\n  fn();');
+      '  if (name === \'ledger\') continue;\n  CURRENT_CHECK = name;\n  fn();');
     assert.notEqual(after, before, '没有匹配到运行循环 —— 本用例的前提失效了');
 
     writeGate(dir, after);

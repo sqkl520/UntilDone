@@ -440,8 +440,16 @@ test('run 在临时目录上跑通，并且把 fork 重放去重', () => {
   }
 });
 
-test('analyzeFile 对不存在的文件抛错（由 run 捕获并跳过）', () => {
-  assert.throws(() => analyzeFile(join(tmpdir(), 'ow-no-such-file-execphase.jsonl')));
+// 2026-12-10（CI run 48552761250）改语义：读不到不再抛，返回空会话。
+// 旧用例「analyzeFile 对不存在的文件抛错（由 run 捕获并跳过）」随之反转 ——
+// 裸抛正是 CI 上结构门红的根因（导出探针直接调用时无人 catch）。
+test('analyzeFile：不存在路径返回空会话，bytes 如实为 0，不抛', () => {
+  let r;
+  assert.doesNotThrow(() => { r = analyzeFile(join(tmpdir(), 'ow-no-such-file-execphase.jsonl')); });
+  assert.equal(r.bytes, 0);
+  assert.equal(r.humanMessages, 0);
+  assert.equal(r.execTools, 0);
+  assert.equal(r.sessionId, null);
 });
 
 test('summarize 的口径字段被完整输出，供报告引用', () => {
