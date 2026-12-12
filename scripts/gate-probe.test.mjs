@@ -60,10 +60,15 @@ function fixture() {
       const seg = r.split('/')[1] || '';
       if (r.split('/').length > 2 && seg.startsWith('.')
         && seg !== '.github' && seg !== '.claude' && seg !== '.untildone') return false;
-      // 匹配目录段 `.tmp/` 或 `.mkbefore/`（必须后跟 / 或字符串结尾），而不是文件名中的 .tmp
-      // 但允许 .tmp-neg-* 文件通过（这是测试用的瞬态文件名）
+      // 匹配目录段 `.tmp/` 或 `.mkbefore/`（必须后跟 / 或字符串结尾）
       if (/\/\.(mkbefore|tmp)(?:\/|$)/.test(r)) return false;
-      if (/\.tmp\.(?!neg-)/.test(r)) return false;
+      if (/\.tmp\./.test(r)) return false;
+      // scripts/ 下点开头的文件一律是**瞬态变异副本**（compose 测试的
+      // `.tmp-neg-*.mjs` 等）：整仓复制与并发测试的创建/删除会竞态 ——
+      // cpSync 的 stat 可能对着已被删除的文件跑，报 ENOENT（2026-12-12 CI 实测
+      // `.tmp-neg-compose-l1-<pid>.mjs`）。点开头文件不属于仓库组成部分（DF-123），
+      // 不进副本；本文件的 O1 用例是在复制**之后**才注入 `.tmp-neg-*` 的，不受影响。
+      if (r.startsWith('/scripts/') && /\/\.[^/]*$/.test(r)) return false;
       return true;
     },
   });

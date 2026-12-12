@@ -142,6 +142,14 @@
   （32 项通过，2 处私有路径未跑）；`node --test scripts/` → tests 2206 / pass 2203 /
   fail 0 / skip 3 / exit 0；`node scripts/check-links.mjs` → 174 份 .md、150 个相对链接、
   0 断链。
+- **CI 首跑红（run 49001565562，46s）：测试文件间竞态** —— `changelog-recorded.test.mjs`
+  的整仓复制没有排除 `scripts/` 下点开头的瞬态副本，与并发运行的
+  `compose-agent-prompt.test.mjs`（会在真实 `scripts/` 写 `.tmp-neg-compose-*.mjs` 再删）
+  撞出 cpSync `ENOENT`（CI 现场：`lstat '.tmp-neg-compose-l1-2898.mjs'`）。
+  修法：`changelog-recorded` 的复制 filter 排除点开头文件，并在 `makeRepo()` 里种一个
+  同形状文件做**确定性负向**（撤回 filter → 本函数断言当场红，不依赖竞态重放）；
+  `gate-probe.test.mjs` 恢复被放宽的 `.tmp` 过滤并对 `scripts/` 点文件统一排除
+  （它的 O1 用例在复制**之后**才注入 `.tmp-neg-*`，不受影响）。
 - **没做 / 没验证（如实记）**：① 崩溃通知没有用 `taskkill` 做真杀进程的端到端演练
   （会真的弹通知并在本机留崩场），测试覆盖的是监听器调用的组成件；② DF-018 的 300 秒
   门槛取值仍无长期真实语料支撑，本轮只验证机制；③ 外部项目上 `scriptReachability`

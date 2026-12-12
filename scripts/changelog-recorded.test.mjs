@@ -1,8 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync, mkdirSync, rmSync, cpSync } from 'node:fs';
-import { join, dirname } from 'node:path';
+import { mkdtempSync, writeFileSync, mkdirSync, rmSync, cpSync, existsSync } from 'node:fs';
+import { join, dirname, basename } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 
@@ -14,11 +14,28 @@ function makeRepo() {
   mkdirSync(join(root, 'scripts'), { recursive: true });
   mkdirSync(join(root, 'docs'), { recursive: true });
   mkdirSync(join(root, 'tasks'), { recursive: true });
-  // check-structure 会 import 同目录的若干模块，整批拷过去，否则它自己起不来
-  cpSync(HERE, join(root, 'scripts'), {
-    recursive: true,
-    filter: (src) => !src.endsWith('.test.mjs'),
-  });
+  // check-structure 会 import 同目录的若干模块，整批拷过去，否则它自己起不来。
+  //
+  // **排除点开头的瞬态副本**（2026-12-12 CI 实测）：测试文件之间是并发跑的，
+  // `compose-agent-prompt.test.mjs` 会在真实 `scripts/` 里创建/删除
+  // `.tmp-neg-compose-*.mjs` 变异副本；把它们带进 cpSync 的窗口会在 stat 处
+  // 报 ENOENT（CI 现场：`.tmp-neg-compose-l1-<pid>.mjs`）。点开头文件本就
+  // 不属于仓库组成部分（DF-123 同一口径），复制夹具一律不带。
+  //
+  // 回归钉住：在真实 scripts/ 里种一个同形状文件，复制必须把它排除 ——
+  // 撤回 filter 本函数当场断言失败（负向证据），不依赖竞态是否发生。
+  const planted = join(HERE, `.tmp-neg-plant-${process.pid}.mjs`);
+  writeFileSync(planted, 'export const planted = 1;\n');
+  try {
+    cpSync(HERE, join(root, 'scripts'), {
+      recursive: true,
+      filter: (src) => !src.endsWith('.test.mjs') && !basename(src).startsWith('.'),
+    });
+  } finally {
+    rmSync(planted, { force: true });
+  }
+  assert.ok(!existsSync(join(root, 'scripts', `.tmp-neg-plant-${process.pid}.mjs`)),
+    '整仓复制把 scripts/ 下点开头的瞬态副本带进了夹具 —— 并发测试的创建/删除会让 cpSync 报 ENOENT');
   writeFileSync(join(root, '.gitignore'), 'tasks/runs/*\n');
   writeFileSync(join(root, 'tasks', 'dev-findings.md'), '# x\n');
   writeFileSync(join(root, 'tasks', 'accepted-deviations.md'), '# x\n');
