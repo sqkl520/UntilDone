@@ -111,11 +111,11 @@ test('取数 · countFiles 目录不在盘上返回 null；后缀过滤只数文
   } finally { rmSync(d, { recursive: true, force: true }); }
 });
 
-test('取数 · CLAIMS 覆盖八个量，每条声明的形状完整（id / file / quantity / re / groups）', () => {
-  // 八个量各自至少一条声明 —— 数量变化时这条先红，逼人确认新量有取数路径。
+test('取数 · CLAIMS 覆盖九个量，每条声明的形状完整（id / file / quantity / re / groups）', () => {
+  // 九个量各自至少一条声明 —— 数量变化时这条先红，逼人确认新量有取数路径。
   const quantities = new Set(CLAIMS.map((c) => c.quantity));
   assert.deepEqual([...quantities].sort(),
-    ['adrs', 'findings', 'gateChecks', 'roles', 'scripts', 'specs', 'stopHook', 'testFiles']);
+    ['adrs', 'findings', 'gateChecks', 'planPremises', 'roles', 'scripts', 'specs', 'stopHook', 'testFiles']);
   for (const c of CLAIMS) {
     assert.ok(c.id && c.file && c.quantity && c.re instanceof RegExp && Array.isArray(c.groups),
       `声明 "${c.id || '(无 id)'}" 形状不完整：${JSON.stringify(Object.keys(c))}`);
@@ -124,10 +124,10 @@ test('取数 · CLAIMS 覆盖八个量，每条声明的形状完整（id / file
 
 // ── (a) 数字与实测不符 → failures（门据此红）──────────────────────────
 
-test('论据对账 · README 写 5 条、实测 2 条 → findings-total 落进 failures（红）', () => {
+test('论据对账 · README 写 5 条、实测 2 条 → findings-total 落进 failures（红）', async () => {
   const d = makeFixture({ readmeFinding: '共 **5** 条 finding' });
   try {
-    const r = scanClaimedNumbers(d);
+    const r = await scanClaimedNumbers(d);
     const hit = byId(r, 'findings-total');
     assert.ok(hit.failure, `没报 failures：${JSON.stringify(r.failures)}`);
     assert.equal(hit.failure.claimed, 5);
@@ -137,11 +137,11 @@ test('论据对账 · README 写 5 条、实测 2 条 → findings-total 落进 
   } finally { rmSync(d, { recursive: true, force: true }); }
 });
 
-test('论据对账 · 分状态数字对不上（fixed/open）→ findings-split-1 落进 failures', () => {
+test('论据对账 · 分状态数字对不上（fixed/open）→ findings-split-1 落进 failures', async () => {
   // 声明正则的字面形状：`N 条 `[fixed]`、**N 条 `[open]`**`（反引号与粗体都在原文里）。
   const d = makeFixture({ readmeFinding: '共 **2** 条 finding。其中 1 条 `[fixed]`、**5 条 `[open]`**' });
   try {
-    const r = scanClaimedNumbers(d);
+    const r = await scanClaimedNumbers(d);
     const hit = byId(r, 'findings-split-1');
     assert.ok(hit.failure, `没报 failures：${JSON.stringify(r.failures)}`);
     // fixed 位对（1）、open 位错（5 vs 实测 1）。
@@ -153,10 +153,10 @@ test('论据对账 · 分状态数字对不上（fixed/open）→ findings-split
 
 // ── (b) 数字一致 → 不进 failures（门据此绿）───────────────────────────
 
-test('论据对账 · README 与实测一致 → findings 声明全部不在 failures', () => {
+test('论据对账 · README 与实测一致 → findings 声明全部不在 failures', async () => {
   const d = makeFixture();
   try {
-    const r = scanClaimedNumbers(d);
+    const r = await scanClaimedNumbers(d);
     const bad = r.failures.filter((f) => f.id.startsWith('findings'));
     assert.deepEqual(bad, [],
       `数字一致却报了 failures：${JSON.stringify(bad)}`);
@@ -170,12 +170,12 @@ test('论据对账 · README 与实测一致 → findings 声明全部不在 fai
 // README-EN 的同表）。每条新声明都要与旧声明同标准：改错数字必须红，
 // 数据源不在必须 unavailable 而不是红。
 
-test('扩绑 · 目录计数量（specs/adrs）：README 写错 → 落进 failures；目录不在 → unavailable', () => {
+test('扩绑 · 目录计数量（specs/adrs）：README 写错 → 落进 failures；目录不在 → unavailable', async () => {
   const d = makeFixture();
   try {
     // 最小夹具没建 docs/spec/ 与 docs/adr/：取数返回 null → unavailable。
     // 这就是「干净 clone 判不了」的同型分支，先断言它不误报为红。
-    let r = scanClaimedNumbers(d);
+    let r = await scanClaimedNumbers(d);
     for (const id of ['specs-readme', 'specs-en', 'adrs-readme', 'adrs-en']) {
       const hit = byId(r, id);
       assert.ok(hit.unavailable, `"${id}" 目录不在盘上应落 unavailable：`
@@ -193,7 +193,7 @@ test('扩绑 · 目录计数量（specs/adrs）：README 写错 → 落进 failu
     // README 现在要同时含两类声明的句子（中文版取 specs-readme / adrs-readme）。
     writeFileSync(join(d, 'README.md'), readFileSync(join(d, 'README.md'), 'utf8')
       + '\n> 31 条结构硬门 · 13 份角色定义 · 15 份规格 · 5 份 ADR。\n');
-    r = scanClaimedNumbers(d);
+    r = await scanClaimedNumbers(d);
     const specHit = byId(r, 'specs-readme');
     assert.ok(specHit.failure, `specs-readme 数字错了却没红：${JSON.stringify(r.failures)}`);
     assert.equal(specHit.failure.claimed, 15);
@@ -220,18 +220,18 @@ test('扩绑 · 目录计数量只数 .md 且互不串目录（spec 目录里的
   } finally { rmSync(d, { recursive: true, force: true }); }
 });
 
-test('扩绑 · gateChecks：CHECK_NAMES 是常量取数，README 写错必红、写对必绿', () => {
+test('扩绑 · gateChecks：CHECK_NAMES 是常量取数，README 写错必红、写对必绿', async () => {
   const d = makeFixture();
   try {
     // gateChecks 不读盘：无论夹具里有没有那个目录它都判得了。
     // 夹具 README 先没有这句话 → miss（判据失去输入的提示分支）。
-    let r = scanClaimedNumbers(d);
+    let r = await scanClaimedNumbers(d);
     assert.ok(byId(r, 'gate-readme').miss, 'gate-readme 在没有该句子的 README 上应落 misses');
     // 写上正确的句子（数量用真实 CHECK_NAMES.length）→ 不进 failures。
     const n = gateChecksCount();
     writeFileSync(join(d, 'README.md'), readFileSync(join(d, 'README.md'), 'utf8')
       + `\n> ${n} 条结构硬门 · 13 份角色定义 · 15 份规格 · 5 份 ADR。\n`);
-    r = scanClaimedNumbers(d);
+    r = await scanClaimedNumbers(d);
     assert.ok(!byId(r, 'gate-readme').failure,
       `写对了还红：${JSON.stringify(r.failures.filter((f) => f.id === 'gate-readme'))}`);
     assert.ok(!byId(r, 'gate-readme').miss, '写对了不该再落 misses');
@@ -239,7 +239,7 @@ test('扩绑 · gateChecks：CHECK_NAMES 是常量取数，README 写错必红�
     const wrong = n === 0 ? 1 : n - 1;
     writeFileSync(join(d, 'README.md'), readFileSync(join(d, 'README.md'), 'utf8')
       .replace(`${n} 条结构硬门`, `${wrong} 条结构硬门`));
-    r = scanClaimedNumbers(d);
+    r = await scanClaimedNumbers(d);
     const hit = byId(r, 'gate-readme');
     assert.ok(hit.failure, `gateChecks 改成 ${wrong} 后必须红：${JSON.stringify(r.failures)}`);
     assert.equal(hit.failure.claimed, wrong);
@@ -292,10 +292,10 @@ test('扩绑 · 端到端（真门子进程）：README-EN 的 "N spec documents
 
 // ── (c) 数据源缺失 → unavailable，不计通过 ────────────────────────────
 
-test('论据对账 · 数据源不在盘上（stop-hook 台账被 gitignore）→ unavailable，不进 failures', () => {
+test('论据对账 · 数据源不在盘上（stop-hook 台账被 gitignore）→ unavailable，不进 failures', async () => {
   const d = makeFixture();
   try {
-    const r = scanClaimedNumbers(d);
+    const r = await scanClaimedNumbers(d);
     const stop = CLAIMS.filter((c) => c.quantity === 'stopHook');
     assert.ok(stop.length >= 5, 'CLAIMS 里应有成组的 stopHook 声明（本用例前提）');
     for (const c of stop) {
@@ -313,10 +313,10 @@ test('论据对账 · 数据源不在盘上（stop-hook 台账被 gitignore）�
 
 // ── (d) 措辞漂移 → misses（提示，不静默）──────────────────────────────
 
-test('论据对账 · 措辞改了导致声明匹配不到 → misses（判据不许静默失去输入）', () => {
+test('论据对账 · 措辞改了导致声明匹配不到 → misses（判据不许静默失去输入）', async () => {
   const d = makeFixture({ readmeFinding: '一共五条问题记录' });
   try {
-    const r = scanClaimedNumbers(d);
+    const r = await scanClaimedNumbers(d);
     const hit = byId(r, 'findings-total');
     assert.ok(hit.miss, `没落进 misses：${JSON.stringify(r.misses)}`);
     assert.ok(!hit.failure, '匹配不到不该被当成「数字对不上」的红');
@@ -372,4 +372,160 @@ test('论据对账 · 端到端：README 的 findings 总数故意改错 → 硬
       `违规里没有「声称 total = ${wrong}」—— 门汇总丢了被改的那条：\n${out}`);
     assert.match(out, /findings-total/, '违规里没有点名声明 id');
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ── (f) planPremises mutation：README 的 "8 项前提事实" 改为 7 → 硬门红并点名 plan-eight-items-readme
+
+test('扩绑 · planPremises mutation：README "N 项前提事实" 改错 → 硬门红并点名 plan-eight-items-readme', async () => {
+  const REPO = join(HERE, '..');
+  const dir = mkdtempSync(join(tmpdir(), 'ow-claimed-e2e3-'));
+  try {
+    cpSync(REPO, dir, {
+      recursive: true,
+      filter: (src) => {
+        const r = src.slice(REPO.length).replace(/\\/g, '/');
+        if (!r) return true;
+        if (r === '/.git' || /^\/\.git\//.test(r)) return false;
+        if (r.startsWith('/dist') || r.startsWith('/node_modules')) return false;
+        if (r.startsWith('/tasks/runs')) return false;
+        if (r.startsWith('/.scratch')) return false;
+        const seg = r.split('/')[1] || '';
+        if (r.split('/').length > 2 && seg.startsWith('.')
+          && seg !== '.github' && seg !== '.claude' && seg !== '.untildone') return false;
+        if (/\/\.(mkbefore|tmp)/.test(r) || /\.tmp\./.test(r)) return false;
+        return true;
+      },
+    });
+    const readme = join(dir, 'README.md');
+    const text = readFileSync(readme, 'utf8');
+    const m = text.match(/(\d+) 项前提事实/);
+    if (!m) {
+      assert.fail('本仓 README 里找不到「N 项前提事实」声明 —— CLAIMS 与 README 脱节了，先对齐声明');
+    }
+    const n = Number(m[1]);
+    const wrong = n === 0 ? 1 : n - 1;   // 一个与当前值不同的数（8 -> 7）
+    writeFileSync(readme, text.replace(m[0], `${wrong} 项前提事实`));
+    const r = spawnSync(process.execPath, [join(dir, 'scripts', 'check-structure.mjs')], {
+      cwd: dir, encoding: 'utf8', timeout: 180000,
+    });
+    const out = `${r.stdout || ''}${r.stderr || ''}`;
+    assert.notEqual(r.status, 0,
+      `planPremises 改成 ${wrong} 后门应当红，实际 exit ${r.status}\n${out.slice(-2000)}`);
+    assert.match(out, new RegExp(`声称 planPremises = ${wrong}`),
+      `违规里没有「声称 planPremises = ${wrong}」—— 门汇总丢了被改的那条：\n${out}`);
+    assert.match(out, /plan-eight-items-readme/, '违规里没有点名声明 id');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// 同理：README-EN 的 "N prerequisite facts" 改错 → 硬门红并点名 plan-eight-items-readme-en
+
+test('扩绑 · planPremises mutation：README-EN "N prerequisite facts" 改错 → 硬门红并点名 plan-eight-items-readme-en', async () => {
+  const REPO = join(HERE, '..');
+  const dir = mkdtempSync(join(tmpdir(), 'ow-claimed-e2e4-'));
+  try {
+    cpSync(REPO, dir, {
+      recursive: true,
+      filter: (src) => {
+        const r = src.slice(REPO.length).replace(/\\/g, '/');
+        if (!r) return true;
+        if (r === '/.git' || /^\/\.git\//.test(r)) return false;
+        if (r.startsWith('/dist') || r.startsWith('/node_modules')) return false;
+        if (r.startsWith('/tasks/runs')) return false;
+        if (r.startsWith('/.scratch')) return false;
+        const seg = r.split('/')[1] || '';
+        if (r.split('/').length > 2 && seg.startsWith('.')
+          && seg !== '.github' && seg !== '.claude' && seg !== '.untildone') return false;
+        if (/\/\.(mkbefore|tmp)/.test(r) || /\.tmp\./.test(r)) return false;
+        return true;
+      },
+    });
+    const en = join(dir, 'README-EN.md');
+    const text = readFileSync(en, 'utf8');
+    const m = text.match(/(\d+) prerequisite facts/);
+    if (!m) {
+      assert.fail('本仓 README-EN 里找不到「N prerequisite facts」声明 —— CLAIMS 与 README-EN 脱节了，先对齐声明');
+    }
+    const n = Number(m[1]);
+    const wrong = n === 0 ? 1 : n - 1;   // 一个与当前值不同的数（8 -> 7）
+    writeFileSync(en, text.replace(m[0], `${wrong} prerequisite facts`));
+    const r = spawnSync(process.execPath, [join(dir, 'scripts', 'check-structure.mjs')], {
+      cwd: dir, encoding: 'utf8', timeout: 180000,
+    });
+    const out = `${r.stdout || ''}${r.stderr || ''}`;
+    assert.notEqual(r.status, 0,
+      `planPremises (EN) 改成 ${wrong} 后门应当红，实际 exit ${r.status}\n${out.slice(-2000)}`);
+    assert.match(out, new RegExp(`声称 planPremises = ${wrong}`),
+      `违规里没有「声称 planPremises = ${wrong}」—— 门汇总丢了被改的那条：\n${out}`);
+    assert.match(out, /plan-eight-items-readme-en/, '违规里没有点名声明 id');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ── (g) planPremises 的两条结构性证据：按 root 取数 + 同义形状全绑 ──────────
+//
+// 2026-12-12 验收实测抓到的两个缺口：
+//   1. compute 忽略传入的 root，直接 import 检查器旁边的 overwatch.mjs ——
+//      副本永远读本仓的 8，副本自己的 PLAN 从未被核对；
+//   2. README L88「查 8 项前提 ·」、L498「8 项前提自检」、CAPABILITIES L17、
+//      GUIDE L44、README-EN L92/L380 的同义形状没绑，改错不产生任何违规。
+
+test('取数 · planPremises 按传入 root 取数（读副本自己的 PLAN，不是模块旁本仓的）', async () => {
+  const d = makeFixture();
+  try {
+    mkdirSync(join(d, 'scripts'), { recursive: true });
+    writeFileSync(join(d, 'scripts', 'overwatch.mjs'), [
+      'export const PLAN = [',
+      "  { id: 'a', what: 'x' },",
+      "  { id: 'b', what: 'y' },",
+      '];',
+      '',
+    ].join('\n'));
+    writeFileSync(join(d, 'README.md'), readFileSync(join(d, 'README.md'), 'utf8') + '\n8 项前提事实。\n');
+    const r = await scanClaimedNumbers(d);
+    const hit = byId(r, 'plan-eight-items-readme');
+    assert.ok(hit.failure, `夹具 PLAN 只有 2 项而 README 写 8 —— 必须红：${JSON.stringify(r.failures)}`);
+    assert.equal(hit.failure.claimed, 8);
+    assert.equal(hit.failure.actual, 2,
+      'actual 必须来自传入 root 的 overwatch.mjs（2 项）—— 读到 8 说明 compute 又去 import 模块旁的本仓文件了');
+  } finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test('扩绑 · planPremises 的全部同义形状：每处写错都各自落进 failures（六文件八声明）', async () => {
+  const d = makeFixture();
+  try {
+    mkdirSync(join(d, 'scripts'), { recursive: true });
+    const planRows = Array.from({ length: 8 }, (_, i) => `  { id: 'p${i}', what: 'x' },`);
+    writeFileSync(join(d, 'scripts', 'overwatch.mjs'),
+      ['export const PLAN = [', ...planRows, '];', ''].join('\n'));
+    // 中文侧三种形状 + 英文侧三种形状 + CAPABILITIES/GUIDE 各一处，数字全部写错（7）。
+    writeFileSync(join(d, 'README.md'), [
+      '# demo',
+      '',
+      '查 7 项前提 · 预算 1000ms',
+      '唯一入口 / 7 项前提自检',
+      '7 项前提事实。',
+      '',
+    ].join('\n'));
+    writeFileSync(join(d, 'README-EN.md'), [
+      'overwatch doctor · 7 prerequisites · budget 1000ms',
+      'Single entry point / 7-prerequisite self-check',
+      'reports 7 prerequisite facts',
+      '',
+    ].join('\n'));
+    mkdirSync(join(d, 'docs'), { recursive: true });
+    writeFileSync(join(d, 'docs', 'CAPABILITIES.md'), '7 项前提事实，每行只说读到什么\n');
+    writeFileSync(join(d, 'docs', 'GUIDE.md'), '一秒内报告 7 项前提事实——Node 版本\n');
+
+    const r = await scanClaimedNumbers(d);
+    const ids = [
+      'plan-eight-items-readme', 'plan-eight-items-readme-query', 'plan-eight-items-readme-selfcheck',
+      'plan-eight-items-readme-en', 'plan-eight-items-readme-en-query', 'plan-eight-items-readme-en-selfcheck',
+      'plan-eight-items-capabilities', 'plan-eight-items-guide',
+    ];
+    for (const id of ids) {
+      const hit = byId(r, id);
+      assert.ok(hit.failure, `"${id}" 写错却没红：${JSON.stringify(r.failures.filter((f) => f.id === id))}`);
+      assert.equal(hit.failure.claimed, 7, `"${id}" 的 claimed 应为 7`);
+      assert.equal(hit.failure.actual, 8, `"${id}" 的 actual 应为 8（夹具 PLAN 的项数）`);
+    }
+  } finally { rmSync(d, { recursive: true, force: true }); }
 });

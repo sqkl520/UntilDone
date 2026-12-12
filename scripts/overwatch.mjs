@@ -588,6 +588,8 @@ async function checkWatcherLive(env, timeoutMs, nowMs) {
         // 时调 judge）。这是 `--health --json` 那条路上的同一个输入。
         procWitness: procWitnessState.witness,
         procWitnessState,
+        // state-lost 检测需要状态目录（healthCheck 只检测、不通知）。
+        stateDir: facts.stateDir,
       });
       body = JSON.stringify({ generatedAt: new Date().toISOString(), ...health });
       r = { ok: health.healthy === true, code: health.healthy ? 0 : 1, out: body, err: '', timedOut: false, via: 'in-process' };
@@ -686,7 +688,7 @@ function checkWatcher(result, env) {
 
 // ── plan（第一行的内容也是数据，不是硬编码的散文）──────────────────────
 
-const PLAN = [
+export const PLAN = [
   { id: 'node', what: '运行时版本 + 两个 API 在不在' },
   { id: 'transcripts', what: '会话记录根目录在哪、多少份、最新一份多旧' },
   { id: 'sources', what: '宿主状态来源（jobs / sessions）在不在' },

@@ -26,7 +26,7 @@ import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { scanClaimedNumbers } from './check-claimed-numbers.mjs';
+import { scanClaimedNumbers, findingsStats, CLAIMS } from './check-claimed-numbers.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = join(HERE, '..');
@@ -38,7 +38,7 @@ const REPO = join(HERE, '..');
  *  · `tasks/runs`：运行台账，含会话 ID，且体积大；
  *  · `.scratch` / `.tmp-*` / `.mkbefore*`：临时物 —— 它们其中就有本文件描述的
  *    「另一个会话正在写这个仓库」留下的文件，带上会让结构门为本仓之外的原因报红。 */
-function fixture() {
+async function fixture() {
   const dir = mkdtempSync(join(tmpdir(), 'ow-dispatch-'));
   cpSync(REPO, dir, {
     recursive: true,
@@ -69,7 +69,12 @@ function fixture() {
     },
   });
   syncTestCount(dir);
-  syncClaimedNumbers(dir);
+  // **必须 await**：scanClaimedNumbers 自 2026-12-12 起是异步的（planPremises 要
+  // import 副本自己的 overwatch.mjs）。不 await 的话副本的文档改写要等
+  // microtask 才发生，而下面 `before()` 里的那次门（spawnSync）在同一同步栈里
+  // 已经跑完 —— 对照组会拿着「未同步」的副本判红（2026-12-12 验收实测：
+  // 10 项违规全在 findings / gateChecks 两条声明上，与元检查无关）。
+  await syncClaimedNumbers(dir);
   return dir;
 }
 
@@ -120,7 +125,7 @@ function runGate(dir, { tries = 2 } = {}) {
  *
  *  判据仍留在原地：改完之后副本照样会对「数字对不对」做一次完整核对。
  *  @returns {void} */
-function syncTestCount(dir) {
+export function syncTestCount(dir) {
   const first = runGate(dir);
   const m = first.out.match(/实跑注册 (\d+) 条/);
   if (!m) return first;                 // 没有这条违规：数字本来就对得上
@@ -175,15 +180,23 @@ function syncTestCount(dir) {
  *  拿 `failures` 里的 `actual` 逐条改写副本文档的声明值。`unavailable` / `misses`
  *  不动 —— 前者是「判不了」（与文档无关），后者改数值救不了措辞。
  *
- *  只处理 `testFiles` / `scripts` / `roles` 三组纯计数：findings / stopHook 的
+ *  只处理 `testFiles` / `scripts` / `roles` / `findings` 四组纯计数：findings / stopHook 的
  *  数据源在 `tasks/` 下，副本与工作树同源（`tasks/dev-findings.md` 被整仓复制、
  *  `tasks/runs` 被排除），此刻本来就一致；真漂了会在对照组红出来，再按同一
  *  原则处理。 */
-function syncClaimedNumbers(dir) {
-  const r = scanClaimedNumbers(dir);
+export async function syncClaimedNumbers(dir) {
+  const r = await scanClaimedNumbers(dir);
+  // **按 quantity 过滤，不是按 field。** failures 里的 `field` 是声明捕获组名
+  // （findings 的是 `fixed` / `open` / `total` …），拿 `['…','findings']` 去比
+  // `field === 'findings'` 永远不命中 —— 2026-12-12 的版本就是这么让 findings
+  // 漂移整条漏同步的（对照组红在「声称 fixed = 93，实际 98」）。
+  const claimById = new Map(CLAIMS.map((c) => [c.id, c]));
+  const findings = findingsStats(dir);
   const byFile = new Map();
   for (const f of r.failures) {
-    if (!['testFiles', 'scripts', 'roles'].includes(f.field)) continue;
+    const claim = claimById.get(f.id);
+    if (!claim) continue;
+    if (!['testFiles', 'scripts', 'roles', 'findings'].includes(claim.quantity)) continue;
     if (!byFile.has(f.file)) byFile.set(f.file, []);
     byFile.get(f.file).push(f);
   }
@@ -193,6 +206,9 @@ function syncClaimedNumbers(dir) {
     let text = readFileSync(p, 'utf8');
     // 逐 id 的替换表：每个 id 对应它声明所在句子的独特形状。
     // 按句子形状替换而不是按裸数字替换 —— 后者会误伤同页别的数字。
+    //
+    // findings 的替换用 `findingsStats(dir)` 的整张表：failures 只带单个标量
+    // `actual`，fixed 与 open 各报一条时拿标量重写会把两个位置写成同一个数。
     const REPLACEMENTS = {
       'test-files-readme-size': (t, actual) => t.replace(/\+ (\d+) 个测试文件/, `+ ${actual} 个测试文件`),
       'test-files-readme-progress': (t, actual) => t.replace(/· (\d+) 个测试文件 ·/, `· ${actual} 个测试文件 ·`),
@@ -210,6 +226,19 @@ function syncClaimedNumbers(dir) {
       'scripts-en': (t, actual) => t.replace(/(\d+) production scripts/g, `${actual} production scripts`),
       'roles-readme': (t, actual) => t.replace(/(\d+) 份角色定义/, `${actual} 份角色定义`),
       'roles-en': (t, actual) => t.replace(/(\d+) role definitions/g, `${actual} role definitions`),
+      // findings-split-1 / findings-en-split-1：README 的 fixed/open 声明。
+      // 分隔符两种语言不同（`、` vs `, `），替换必须原样保留，否则声明正则
+      // 匹配不到 —— 数字改对了，判据却失去输入（misses 而不是通过）。
+      'findings-split-1': (t) => t.replace(/(\d+) 条 `\[fixed\]`、\*\*(\d+) 条 `\[open\]`\*\*/g,
+        `${findings.fixed} 条 \`[fixed]\`、**${findings.open} 条 \`[open]\`**`),
+      'findings-en-split-1': (t) => t.replace(/(\d+) `\[fixed\]`, \*\*(\d+) `\[open\]`\*\*/g,
+        `${findings.fixed} \`[fixed]\`, **${findings.open} \`[open]\`**`),
+      'findings-split-2': (t) => t.replace(/(\d+) 条 `\[wontfix\]`、(\d+) 条 `\[partially fixed\]`、(\d+) 条 `\[triaged\]`/g,
+        `${findings.wontfix} 条 \`[wontfix]\`、${findings.partiallyFixed} 条 \`[partially fixed]\`、${findings.triaged} 条 \`[triaged]\``),
+      'findings-en-split-2': (t) => t.replace(/(\d+) `\[wontfix\]`, (\d+) `\[partially fixed\]`, (\d+) `\[triaged\]`/g,
+        `${findings.wontfix} \`[wontfix]\`, ${findings.partiallyFixed} \`[partially fixed]\`, ${findings.triaged} \`[triaged]\``),
+      'findings-total': (t) => t.replace(/共 \*\*(\d+)\*\* 条 finding/g, `共 **${findings.total}** 条 finding`),
+      'findings-en-total': (t) => t.replace(/holds \*\*(\d+)\*\* findings/g, `holds **${findings.total}** findings`),
     };
     let next = text;
     for (const f of items) {
@@ -241,8 +270,8 @@ let BASE = null;
  *  同一件事，只是多花 9 秒。省掉它，全量测试少一次 40 文件的 import 探针。 */
 let BASE_GATE = null;
 
-test.before(() => {
-  BASE = fixture();
+test.before(async () => {
+  BASE = await fixture();
   BASE_GATE = runGate(BASE);
 });
 test.after(() => { if (BASE) rmSync(BASE, { recursive: true, force: true }); });
@@ -308,9 +337,9 @@ test('元检查 · 表行还在但调用被跳过 → 门必须红（真删 disp
     // 无关，只要循环还在跑就一定在。注射点选 `continue` 之后、`fn()` 之前，
     // 于是「表行还在、只是这一条不跑」这个形态被精确复现。
     const before = readGate(dir);
-    const anchor = '  CURRENT_CHECK = name;\n  fn();';
+    const anchor = '  CURRENT_CHECK = name;\n  await fn();';
     const after = before.replace(anchor,
-      '  if (name === \'ledger\') continue;\n  CURRENT_CHECK = name;\n  fn();');
+      '  if (name === \'ledger\') continue;\n  CURRENT_CHECK = name;\n  await fn();');
     assert.notEqual(after, before, '没有匹配到运行循环 —— 本用例的前提失效了');
 
     writeGate(dir, after);

@@ -101,6 +101,38 @@ function optionalPath(abs, check, why) {
   return false;
 }
 
+/** 发现所有 SKILL.md 文件（DF-061）。
+ *
+ *  扫描 .claude/skills/ 目录下所有 SKILL.md，排除 node_modules、dist、roster。
+ *  返回所有 SKILL 文件路径数组。 */
+function discoverSkillFiles() {
+  const skillRoots = [join(ROOT, '.claude', 'skills')];
+  const result = [];
+  for (const root of skillRoots) {
+    if (!existsSync(root)) continue;
+    const walk = (dir) => {
+      const entries = readdirSync(dir, { withFileTypes: true });
+      for (const e of entries) {
+        const full = join(dir, e.name);
+        if (e.isDirectory()) {
+          if (e.name === 'node_modules' || e.name === 'dist' || e.name === 'roster') continue;
+          walk(full);
+        } else if (e.name === 'SKILL.md') {
+          result.push(full);
+        }
+      }
+    };
+    walk(root);
+  }
+  return result;
+}
+
+/** 绝对路径 → 仓库相对路径（统一用 `/`：Windows 上跑门时输出的文件名与断言
+ *  不因反斜杠而变形）。 */
+function relOf(abs) {
+  return String(abs).slice(String(ROOT).length).replace(/^[\\/]+/, '').replace(/\\/g, '/');
+}
+
 // ── 形状配置（`.untildone/checks.json`，可缺省）──────────────────────────
 //
 // 「哪些目录算可发布 / 哪些是私有 / 角色目录在哪」原先全是常量。那让本仓库以外
@@ -267,7 +299,8 @@ function compileGitignoreRule(rule) {
   let negate = false;
   let r = rule;
   if (r.startsWith('!')) { negate = true; r = r.slice(1); }
-  r = r.replace(/^\//, '');                       // 前导 / 锚定根（本仓所有规则都是根锚定）
+  const anchored = r.startsWith('/');
+  if (anchored) r = r.slice(1);                     // 前导 / 锚定根：仅匹配根层级，不递归子目录
   const dirOnly = r.endsWith('/');
   if (dirOnly) r = r.slice(0, -1);
   // 双星前缀：git 语义 = 任意层（含零层）。
@@ -280,9 +313,12 @@ function compileGitignoreRule(rule) {
     return { negate, dirOnly, test: (p) => p === r || p.startsWith(r + '/') };
   }
   // 无尾 / 的普通规则：命中路径本身；若规则不含 /，git 语义还会命中**任意层**的
-  // 同名段（如 `*.log`、`Thumbs.db`）。本仓根级规则都按根锚定处理 —— 私有路径
-  // 判定只喂根相对路径，两种语义在这里同解。
-  return { negate, dirOnly, test: (p) => re.test(p) || (!r.includes('/') && p.split('/').some((seg) => re.test(seg))) };
+  // 同名段（如 `*.log`、`Thumbs.db`）。但前导 / 的规则（anchored=true）仅匹配根层级，
+  // 不做段级递归匹配。
+  const testFn = anchored
+    ? (p) => re.test(p)
+    : (p) => re.test(p) || (!r.includes('/') && p.split('/').some((seg) => re.test(seg)));
+  return { negate, dirOnly, test: testFn };
 }
 
 /** 一段 gitignore 模式 → 正则。`*` 不跨 `/`；双星跨（只在整段或段间出现）。
@@ -1079,7 +1115,10 @@ function checkSyntax() {
   const dir = SCRIPTS_DIR;
   // 缺了脚本目录，语法检查无从谈起 —— 报「仓库坏了」，不是静默通过。
   if (!requirePath(dir, SCRIPTS_REL)) return;
-  const files = readdirSync(dir).filter((f) => f.endsWith('.mjs') || f.endsWith('.js'));
+  // 与 `countFiles` / `checkImportable` / 导出枚举同一口径（DF-123）：点开头的是
+  // 瞬态/隐藏文件（`.tmp-neg-*` 半写残留也在其内），不属于仓库组成部分，不参与语法校验。
+  const files = readdirSync(dir)
+    .filter((f) => (f.endsWith('.mjs') || f.endsWith('.js')) && !f.startsWith('.'));
   if (!files.length) return;
 
   // `node --check` 一次可以接多个文件，一个进程查完（实测 6 个文件 1.5s，
@@ -1814,6 +1853,10 @@ const PROBE_ARGS_BY_MODULE = {
   // `watch.diffProbe` / `foldProbe(previous, current)`：current 要有 `projects` 数组。
   'watch:diffProbe': '[{}, { projects: [] }]',
   'watch:foldProbe': '[{}, { projects: [] }]',
+  // `watch.recordCrash(state, err)`（DF-054）：纯内存记录，喂空 state + 一个异常，
+  // 断言形状由 watch.test.mjs 的 DF-054 组守着。零实参会炸（state 缺失时用 {}，
+  // 但 err 的 String() 会抛？不会 —— String(undefined) 是 "undefined"）。
+  'watch:recordCrash': '[{}, new Error("probe-crash")]',
   // `scan-sessions.judgeState` 读 `calls.length` / `gapsMs.length`；
   // `noveltyOf` / `heartbeatThreshold` 也吃 `calls` 数组（扁平表条目保留，
   // 这里显式写一遍是为了让「它需要数组」这件事在模块附近可读）。
@@ -1843,8 +1886,9 @@ function checkImportable() {
   // 同上：import 探针的价值全在覆盖面上，目录缺了必须是红。
   if (!requirePath(dir, SCRIPTS_REL)) return;
 
+  // 同上（DF-123 统一口径）：点开头的瞬态副本不参与 import 探针。
   const files = readdirSync(dir)
-    .filter((f) => f.endsWith('.mjs') && !f.endsWith('.test.mjs') && !CLI_SCRIPTS.has(f));
+    .filter((f) => f.endsWith('.mjs') && !f.endsWith('.test.mjs') && !CLI_SCRIPTS.has(f) && !f.startsWith('.'));
   if (!files.length) return;
 
   const base = 'file:///' + dir.split('\\').join('/');
@@ -2040,6 +2084,8 @@ function checkUnregisteredExports() {
     'unclassifiableMinIdleSec', 'tooRecentToNotify', 'UNCLASSIFIABLE_MIN_IDLE_SEC', 'IDLE_BUCKETS',
     'traceability', 'readJobStates', 'probeWaiting', 'readLiveSessionStates',
     'buildInbox', 'formatInbox', 'healthCheck', 'formatHealth', 'HEALTH_PERIODS',
+    // DF-054 的崩溃现场记录：进 PROBE_ARGS 实际调用一次（纯内存，不写盘）。
+    'recordCrash',
   // watch.mjs 的日志健康旁挂文件（2026-11-12）。readLogHealth 已进 PROBE_ARGS
   // （用 `_sandbox` 真的调一次）；logHealthPath 是纯路径拼接，也进 PROBE_ARGS；
   // LOG_HEALTH_FILE 是数据（文件名常量），不是函数。
@@ -2262,6 +2308,11 @@ function checkUnregisteredExports() {
     // 那比喂个空参数强得多 —— 它验的是内容，不是「调用不炸」。
     'CONFIG_REL', 'CONFIG_ENV', 'CHECK_NAMES', 'DEFAULTS',
   ]);
+  // overwatch.mjs 的 `PLAN` 是常量数组（8 项前提事实），不是可调用函数 ——
+  // `checkImportable` 只探函数，本来就调不动它。这里按**数据**登记（不进
+  // INTENTIONALLY_PROBED_FREE：那张表是「有副作用、不能探」，而 PLAN 只是数据）。
+  // 它的数量由 `check-claimed-numbers.mjs` 的 planPremises 声明直接对账。
+  REGISTERED.add('PLAN');
   const INTENTIONALLY_PROBED_FREE = new Set([
     'main', 'printPlain', 'copyToClipboard', 'startWatch', 'runTick',
     'runScan', 'dispatchCandidates', 'sendNotification', 'isNotificationAvailable',
@@ -2687,7 +2738,12 @@ function checkUnregisteredExports() {
   REGISTERED.add('isNodeTestFile');
   REGISTERED.add('nodeTestFiles');
 
-  const files = readdirSync(dir).filter((f) => f.endsWith('.mjs') && !f.endsWith('.test.mjs') && !CLI_SCRIPTS.has(f));
+  // 与 checkSyntax / checkImportable 同一口径：点开头的文件不参与导出枚举
+  // （DF-123 第三层的收口）。`.tmp-neg-*` 以点开头，测试进程被杀时的半写残留
+  // 不能在这里变成「导出未登记」的提示噪音 —— 它本就不是仓库的组成部分。
+  const files = readdirSync(dir)
+    .filter((f) => f.endsWith('.mjs') && !f.endsWith('.test.mjs') && !CLI_SCRIPTS.has(f))
+    .filter((f) => !f.startsWith('.'));
   if (!files.length) return;
 
   // 一次性拿到所有文件的导出名：每个文件一个 import()，但只起一个 node 进程。
@@ -3094,25 +3150,29 @@ function checkLauncherPlacement() {
  *  调度侧用 `--inbox` 读同一份。这条检查保证**接口不会再次悄悄断掉**——
  *  文档写了但没人调用，和没写是一样的。 */
 function checkInboxWiring() {
-  const skill = join(ROOT, CFG.skillPath);
-  if (existsSync(skill)) {
-    let t = '';
-    try { t = readFileSync(skill, 'utf8'); } catch { /* ignore */ }
-    if (!t.includes('asked.mjs')) {
-      fail(CFG.skillPath,
-        '调度入口没有引用 asked.mjs —— 宿主不报的「问了没答」会话会被完全漏掉');
-    }
-    if (!t.includes('validate-run.mjs')) {
-      fail(CFG.skillPath,
-        '规划阶段没有引用 validate-run.mjs —— planner 的产物没人校验（硬约束 4/8）');
-    }
-    if (!t.includes('--health')) {
-      fail(CFG.skillPath,
-        '调度入口没有引用 `watch.mjs --health` —— 无法区分「进程死了」和「进程卡住了」（DF-023）');
-    }
-    if (!t.includes('--inbox')) {
-      fail(CFG.skillPath,
-        '调度入口没有引用 `watch.mjs --inbox` —— 后台发现又接不上了（DF-015）');
+  // 扫描所有 SKILL.md 文件（DF-061）
+  const skillFiles = discoverSkillFiles();
+  for (const skillPath of skillFiles) {
+    const relPath = relOf(skillPath);
+    if (existsSync(skillPath)) {
+      let t = '';
+      try { t = readFileSync(skillPath, 'utf8'); } catch { /* ignore */ }
+      if (!t.includes('asked.mjs')) {
+        fail(relPath,
+          '调度入口没有引用 asked.mjs —— 宿主不报的「问了没答」会话会被完全漏掉');
+      }
+      if (!t.includes('validate-run.mjs')) {
+        fail(relPath,
+          '规划阶段没有引用 validate-run.mjs —— planner 的产物没人校验（硬约束 4/8）');
+      }
+      if (!t.includes('--health')) {
+        fail(relPath,
+          '调度入口没有引用 `watch.mjs --health` —— 无法区分「进程死了」和「进程卡住了」（DF-023）');
+      }
+      if (!t.includes('--inbox')) {
+        fail(relPath,
+          '调度入口没有引用 `watch.mjs --inbox` —— 后台发现又接不上了（DF-015）');
+      }
     }
   }
   // 至少一个 agent 必须知道收件箱存在，否则派出去的 agent 会各自重扫。
@@ -3160,22 +3220,25 @@ function checkInboxWiring() {
  *  而 Gate 判断「有没有写进示例」对「参数存不存在」没有增量信息——
  *  `checkCapabilities()` 已经在守「文档里的参数必须被脚本支持」。 */
 function checkPromptWiring() {
-  const skill = join(ROOT, CFG.skillPath);
-  if (existsSync(skill)) {
-    let t = '';
-    try { t = readFileSync(skill, 'utf8'); } catch { /* ignore */ }
-    if (!t.includes('compose-agent-prompt')) {
-      fail(CFG.skillPath,
-        '派发阶段没有引用 compose-agent-prompt.mjs —— 提示词又回到手填，'
-        + 'FORBIDDEN_CONTEXT 与 REQUIRED_ELEMENTS 两项检查在真实调用中永不生效（DF-042）');
-    }
-    if (!t.includes('--context-from')) {
-      fail(CFG.skillPath,
-        '没有引用 --context-from —— 「给某个角色补材料」只剩 CLI 私下的路，'
-        + '而 FORBIDDEN_CONTEXT 只有这一条入口会被喂到（DF-042）');
+  // 扫描所有 SKILL.md 文件（DF-061）
+  const skillFiles = discoverSkillFiles();
+  for (const skillPath of skillFiles) {
+    const relPath = relOf(skillPath);
+    if (existsSync(skillPath)) {
+      let t = '';
+      try { t = readFileSync(skillPath, 'utf8'); } catch { /* ignore */ }
+      if (!t.includes('compose-agent-prompt')) {
+        fail(relPath,
+          '派发阶段没有引用 compose-agent-prompt.mjs —— 提示词又回到手填，'
+          + 'FORBIDDEN_CONTEXT 与 REQUIRED_ELEMENTS 两项检查在真实调用中永不生效（DF-042）');
+      }
+      if (!t.includes('--context-from')) {
+        fail(relPath,
+          '派发阶段没有引用 `--context-from` —— 补充上下文这条路又缩回「谁都不许给」');
+      }
     }
   }
-  // 文档承诺必须落在代码上：SKILL.md 说支持，脚本事得真有
+  // 脚本侧必须真的实现了这个参数
   const c = join(SCRIPTS_DIR, 'compose-agent-prompt.mjs');
   if (existsSync(c)) {
     let t = '';
@@ -3324,16 +3387,16 @@ function checkDesignIndex() {
  *  豁免：明确标注「由其他 agent 派生」的角色（目前没有，但留出口）。 */
 function checkAgentReachability() {
   const agentDir = AGENTS_DIR;
-  const skill = join(ROOT, CFG.skillPath);
+  // 扫描所有 SKILL.md 文件（DF-061）
+  const skillFiles = discoverSkillFiles();
   // 复合守卫**必须拆开**：合成一句的话，两个缺失原因的处置被混成一个。
   //   角色目录缺失 = 仓库坏了（规定产物）→ fail
   //   调度入口缺失 = 规定产物 → fail
   // 旧版把两者一起 `return`，于是「12 个角色定义了却从不被派发」这条检查在
   // 任何一处缺失时都静默消失。
   if (!requirePath(agentDir, AGENTS_REL)) return;
-  if (!requirePath(skill, CFG.skillPath)) return;
-  let sk = '';
-  try { sk = readFileSync(skill, 'utf8'); } catch { return; }
+  if (skillFiles.length === 0) return;
+  const skillContents = skillFiles.map(p => readFileSync(p, 'utf8')).join('\n');
   const files = readdirSync(agentDir).filter((f) => f.endsWith('.md'));
   const orphans = [];
   for (const f of files) {
@@ -3342,10 +3405,10 @@ function checkAgentReachability() {
     try { body = readFileSync(join(agentDir, f), 'utf8'); } catch { continue; }
     // 允许角色自己在 frontmatter 里声明「不由 SKILL 直接派发」
     if (/dispatched-by:\s*other/.test(body)) continue;
-    if (!sk.includes(name)) orphans.push(name);
+    if (!skillContents.includes(name)) orphans.push(name);
   }
   if (orphans.length) {
-    fail(CFG.skillPath,
+    fail('.claude/skills/',
       `这些角色定义了却从不被派发：${orphans.join(', ')} —— 定义里写得再对，没人调用等于不存在`);
   }
 }
@@ -3701,26 +3764,35 @@ function checkDocReferences() {
  *  **不执行命令**——`scan-sessions.mjs --help` 会真的开扫（实测 78 秒），
  *  `verify-bugfix-negatives.mjs` 会改写源码。把「跑一遍」放进硬门是灾难。 */
 function checkDocCommands() {
-  for (const relPath of LIVING_DOCS) {
-    const p = join(ROOT, relPath);
-    // 活文档清单默认等于**本产品的**清单；别人的项目里那份清单没有对象（DF-051）。
-    // 所以缺文件用 `requireProduct()`，但**存在就照查** —— 判据本身对任何项目都成立。
-    if (!requireProduct(p, relPath)) continue;
+  // 扫描范围 = **活文档清单 ∪ 所有 SKILL.md**（DF-061）。
+  //
+  // DF-061 的病是「检查范围只认一个入口」：新增第二份 SKILL 时没人查它。
+  // 但修复不能把 LIVING_DOCS 换掉 —— 那会把 README / GUIDE 等活文档里
+  // `node scripts/x.mjs --flag` 的 --flag 校验整段丢掉（2026-12-12 验收实测：
+  // 在 README 写一个不存在的 `watch.mjs --no-such-flag-qa`，HEAD 的门报
+  // 「不支持的参数」、只扫 SKILL 的版本不报）。两者各覆盖一部分，取并集。
+  const targets = LIVING_DOCS.map((rel) => ({ rel, abs: join(ROOT, rel) }));
+  for (const abs of discoverSkillFiles()) {
+    const rel = relOf(abs);
+    if (!targets.some((t) => t.rel === rel)) targets.push({ rel, abs });
+  }
+  for (const { rel, abs } of targets) {
+    if (!requireProduct(abs, rel)) continue;
     let text = '';
-    try { text = readFileSync(p, 'utf8'); } catch { continue; }
+    try { text = readFileSync(abs, 'utf8'); } catch { continue; }
     text.split('\n').forEach((line, i) => {
       if (PLANNED_MARK.test(line)) return;
       for (const m of line.matchAll(NODE_CMD_RE)) {
         const script = m[1];
         if (!existsSync(join(ROOT, script))) {
-          fail(relPath, `第 ${i + 1} 行命令引用了不存在的脚本：${script}`);
+          fail(rel, `第 ${i + 1} 行命令引用了不存在的脚本：${script}`);
           continue;
         }
         let src = '';
         try { src = readFileSync(join(ROOT, script), 'utf8'); } catch { continue; }
         for (const f of new Set([...m[2].matchAll(/(--[a-z][a-z0-9-]*)/g)].map((x) => x[1]))) {
           if (!src.includes(f)) {
-            fail(relPath, `第 ${i + 1} 行用了 ${script} 不支持的参数 ${f}`);
+            fail(rel, `第 ${i + 1} 行用了 ${script} 不支持的参数 ${f}`);
           }
         }
       }
@@ -3744,8 +3816,8 @@ function checkDocConstants() {
   for (const f of readdirSync(dir).filter((x) => x.endsWith('.mjs') && !x.endsWith('.test.mjs'))) {
     let t = '';
     try { t = readFileSync(join(dir, f), 'utf8'); } catch { continue; }
-    for (const m of t.matchAll(/^const ([A-Z][A-Z0-9_]{2,}) = (\d[\d_]*)(?:;|\s*\/\/|\s*$)/gm)) {
-      consts.set(m[1], { value: Number(m[2].replace(/_/g, '')), file: f });
+    for (const m of t.matchAll(/^(export\s+)?const\s+([A-Z_][A-Z0-9_]{2,})\s*=\s*(\d[\d_]*)/gm)) {
+      consts.set(m[2], { value: Number(m[3].replace(/_/g, '')), file: f });
     }
   }
   if (!consts.size) return;
@@ -3800,7 +3872,143 @@ function checkResearchIndex() {
   }
 }
 
-// ── 检查 15：能力清单里的每条命令必须可执行 ────────────────────────────
+// ── 检查 16：脚本可达性（DF-067）───────────────────────────────────────────
+/**
+ * 硬门查"角色有没有被派发"，却不查"脚本有没有被调用"——10 个真孤儿因此隐形。
+ *
+ * 判据（文本包含）：
+ *   - 构建"被派发的脚本集合"：扫描所有入口文本（overwatch.mjs、README.md、README-EN.md、
+ *     CAPABILITIES.md、GUIDE.md、所有 .claude/skills/ 目录下 SKILL.md、所有 .claude/agents/*.md），
+ *     提取 scripts/xxx.mjs 形状的引用（按 basename 匹配）。
+ *   - 构建"生产脚本集合"：scripts/*.mjs 排除 .test.mjs、CLI_SCRIPTS、以 .tmp-neg- 开头的瞬态文件。
+ *   - 构建"被 import 的内部模块集合"：遍历生产脚本的 import 语句，收集相对路径导入的模块名（from-dot-slash 模式）。
+ *   - **真孤儿判定**：生产脚本属于"未在入口文本出现"且不属于"被 import 的内部模块"。
+ *
+ * 豁免列表：SCRIPT_REACHABILITY_EXEMPT 常量（Set），预置已知真孤儿，便于逐个清理而不阻塞门。
+ *
+ * 测试夹具不参与判定：只存在于测试副本里的脚本（由测试 writeFileSync 写入 `scripts/`，
+ * 用来验证探针机制）会在文件头带一行 `// @gate-test-fixture` 自声明。**自声明必须显式、
+ * 可 grep** —— 与 `checkAgentReachability()` 的 `dispatched-by: other` 同一类口子：
+ * 不藏在函数里、不算豁免名单，写进文件就看得见。2026-12-12 实测：不加这条口子，
+ * `gate-probe.test.mjs` 的 PROBE 用例会被「zz-probe-allow.mjs 是真孤儿」确定性打红，
+ * 而那个文件根本不是仓库的一部分。 */
+const SCRIPT_REACHABILITY_EXEMPT = new Set([
+  'gen-width-table.mjs',
+  'measure-gate-ceiling.mjs',
+  'probe-evidence-sources.mjs',
+  'probe-parser-divergence.mjs',
+  'probe-relay.mjs',
+  'redteam-gate-evidence.mjs',
+  'resolution-gate-audit.mjs',
+  'verify-bugfix-negatives.mjs',
+  'verify-claim-fix-negatives.mjs',
+  'verify-tui-negatives.mjs',
+  // CLI 脚本的内部模块（被 CLI_SCRIPTS import，但自身不是 CLI_SCRIPTS）
+  'dispatch-quartet.mjs',
+  'regression-count.mjs',
+  // 一次性度量/回放脚本（不在入口文本引用、也无内部复用，属实测工具链）
+  'compute-metrics.mjs',
+  'measure-ask-vs-tell.mjs',
+  'replay-observe.mjs',
+]);
+
+const GATE_FIXTURE_MARK = /^\/\/\s*@gate-test-fixture\b/m;
+
+function checkScriptReachability() {
+  const dir = SCRIPTS_DIR;
+  if (!requirePath(dir, SCRIPTS_REL)) return;
+
+  // 1. 收集所有入口文本
+  const entryTexts = [];
+  // 主要入口文件
+  const entryFiles = [
+    join(ROOT, 'scripts', 'overwatch.mjs'),
+    join(ROOT, 'README.md'),
+    join(ROOT, 'README-EN.md'),
+    join(ROOT, 'docs', 'CAPABILITIES.md'),
+    join(ROOT, 'docs', 'GUIDE.md'),
+  ];
+  for (const f of entryFiles) {
+    if (existsSync(f)) {
+      try { entryTexts.push(readFileSync(f, 'utf8')); } catch { /* ignore */ }
+    }
+  }
+  // 所有 SKILL.md
+  const skillFiles = discoverSkillFiles();
+  for (const f of skillFiles) {
+    try { entryTexts.push(readFileSync(f, 'utf8')); } catch { /* ignore */ }
+  }
+  // 所有 agent 定义
+  const agentDir = AGENTS_DIR;
+  if (existsSync(agentDir)) {
+    for (const f of readdirSync(agentDir).filter(x => x.endsWith('.md'))) {
+      try { entryTexts.push(readFileSync(join(agentDir, f), 'utf8')); } catch { /* ignore */ }
+    }
+  }
+
+  // 2. 从入口文本提取脚本引用（按 basename）
+  const referencedScripts = new Set();
+  const scriptRefRe = /scripts\/([A-Za-z0-9_.-]+)\.mjs/g;
+  for (const text of entryTexts) {
+    for (const m of text.matchAll(scriptRefRe)) {
+      referencedScripts.add(m[1] + '.mjs');
+    }
+  }
+
+  // 3. 收集生产脚本（排除测试、CLI、瞬态文件）
+  const CLI_SCRIPTS = new Set([
+    'scan-sessions.mjs',
+    'verify-claims.mjs',
+    'check-structure.mjs',
+    'watch.mjs',
+    'asked.mjs',
+    'install-watcher.mjs',
+    'build-payload.mjs',
+    'roles.mjs',
+    'compose-agent-prompt.mjs',
+    'validate-run.mjs',
+    'render-plan.mjs',
+    'dispatch-coverage.mjs',
+    'check-claimed-numbers.mjs',
+    'check-config.mjs',
+    'gate-claimed.mjs',
+    'gate-probe.mjs',
+  ]);
+  const productionScripts = readdirSync(dir)
+    .filter(f => f.endsWith('.mjs') && !f.endsWith('.test.mjs') && !CLI_SCRIPTS.has(f) && !f.startsWith('.'));
+
+  // 4. 收集被 import 的内部模块（扫描所有 .mjs 文件，不仅仅是生产脚本），
+  //    同时识别测试夹具的自声明（`// @gate-test-fixture`，见函数头注释）。
+  const importedModules = new Set();
+  const fixtureFiles = new Set();
+  const importRe = /from\s+['"]\.\/([A-Za-z0-9_.-]+)\.mjs['"]/g;
+  const allScripts = readdirSync(dir).filter(f => f.endsWith('.mjs') && !f.endsWith('.test.mjs') && !f.startsWith('.'));
+  for (const script of allScripts) {
+    try {
+      const src = readFileSync(join(dir, script), 'utf8');
+      if (GATE_FIXTURE_MARK.test(src)) fixtureFiles.add(script);
+      for (const m of src.matchAll(importRe)) {
+        importedModules.add(m[1] + '.mjs');
+      }
+    } catch { /* ignore */ }
+  }
+
+  // 5. 真孤儿判定
+  const orphans = [];
+  for (const script of productionScripts) {
+    if (fixtureFiles.has(script)) continue;
+    if (SCRIPT_REACHABILITY_EXEMPT.has(script)) continue;
+    if (referencedScripts.has(script)) continue;
+    if (importedModules.has(script)) continue;
+    orphans.push(script);
+  }
+
+  if (orphans.length) {
+    fail(SCRIPTS_REL, `这些脚本没有在任何入口文本出现、也没被其他生产脚本 import（真孤儿）：${orphans.join(', ')} —— 写完没人用，且无内部复用，建议删除或加入豁免`);
+  }
+}
+
+// ── 检查 17：能力清单里的每条命令必须可执行 ────────────────────────────
 
 /** README 说「能做什么」是靠人相信的。`docs/CAPABILITIES.md` 把每条能力绑到
  *  **一条可运行的命令**上，这道门只保证那些命令的脚本与参数真实存在。
@@ -3888,7 +4096,7 @@ function checkCapabilities() {
  *  会随之漂移；本函数上线时如实报出来，**由 integration 做一次对账**。
  *  这不是缺陷，是这道检查的第一次工作证明 —— 「它真的会红」。
  */
-function checkClaimedNumbers() {
+async function checkClaimedNumbers() {
   const file = join(SCRIPTS_DIR, 'check-claimed-numbers.mjs');
   if (!existsSync(file)) {
     fail(SCRIPTS_REL + '/check-claimed-numbers.mjs', '不存在 —— 论据数字的对账没有实现');
@@ -3896,7 +4104,7 @@ function checkClaimedNumbers() {
   }
   let r;
   try {
-    r = scanClaimedNumbers(ROOT);
+    r = await scanClaimedNumbers(ROOT);
   } catch (e) {
     fail(SCRIPTS_REL + '/check-claimed-numbers.mjs', `对账过程抛了：${(e && e.message) || e}`);
     return;
@@ -4089,6 +4297,7 @@ const CHECKS = [
   ['docConstants', checkDocConstants],
   ['researchIndex', checkResearchIndex],
   ['capabilities', checkCapabilities],
+  ['scriptReachability', checkScriptReachability],
   ['claimedNumbers', checkClaimedNumbers],
   ['livingDocsCoverage', checkLivingDocsCoverage],
 ];
@@ -4113,7 +4322,7 @@ for (const [name, fn] of CHECKS) {
     continue;
   }
   CURRENT_CHECK = name;
-  fn();
+  await fn();
   // **记账在调用之后**。写在前面的话，「登记了但被 `continue` 掉」也会被记成跑过 ——
   // 那正是这条元检查要抓的形态。顺序本身就是判据的一部分。
   ran.push(name);

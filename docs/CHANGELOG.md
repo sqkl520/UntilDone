@@ -23,6 +23,131 @@
 
 ## [Unreleased]
 
+### 2026-12-12 验收 FAIL 修复批：O1 导出枚举、O2 锚定单元用例、O4 前提事实按 root 取数、DF-061 并集恢复、可达性夹具口子、测试互 import 移除、DF-018/054 真实负向用例，测试数 2187 → 2206
+
+验收判定为 FAIL（O4、台账、全局、集成四项不达标）后的修复。每条修法都附负向证据；
+实测数字均来自 `node scripts/check-structure.mjs` 与临时 git worktree 副本里的
+`node --test scripts/`（工作树本身不提交、不跑全量当证据）。
+
+#### O1：`checkUnregisteredExports` 与 `checkSyntax` / `checkImportable` 口径统一
+
+- `check-structure.mjs` 的导出枚举此前仍会 import 点开头的瞬态副本并打「导出未登记」
+  提示；现在与 `checkSyntax` / `checkImportable` / `countFiles` 同一口径：点开头文件一律跳过。
+- `gate-probe.test.mjs` 的 O1-999 用例补一条断言：修后输出**任何位置**都不得出现
+  `.tmp-neg-999.mjs`（覆盖「违规里没有」之外的提示区）。
+- 负向：注入 `.tmp-neg-999.mjs` 并回退该过滤 → 输出点名该文件的「导出未登记」提示。
+
+#### O2：`compileGitignoreRule` 前导 `/` 语义改为单元级抽取测试
+
+- 旧三条用例「跑整门看 exit 0」在文档数字漂移时全红，且其所谓负向用例把 `anchored`
+  改坏后仍断言门 exit 0，证明不了锚定语义（验收实测）。
+- 现在从门源码**抽取** `globSegToRe` + `compileGitignoreRule`（`new Function`，不是复制实现），
+  钉住 6 种形状：`/rootonly.txt` × `rootonly.txt` / `a/rootonly.txt`、`rootonly.txt` ×
+  `a/rootonly.txt`、`/dist/` × `dist` / `dist/x.mjs` / `a/dist`、`*.log`、`!` 取反。
+- 负向：把 `anchored` 分支改回复现旧实现（去前导 `/` 后与无前导同解）→
+  `/rootonly.txt` 对 `a/rootonly.txt` 由 false 翻成 true；只把 `anchored` 置 false
+  不删路径里的 `/` 不会翻转行为（第一版负向用例这么错过）。
+
+#### O3：`checkDocConstants` 识别 `export const` 形态
+
+- 源正则从 `^const ([A-Z][A-Z0-9_]{2,}) =` 改为
+  `^(export\s+)?const\s+([A-Z_][A-Z0-9_]{2,})\s*=\s*(\d[\d_]*)`，`consts` 表键名去掉
+  `export` 前缀 —— 此前 `export const MAX_BLOCKS = 6` 等导出常量零机制核：README
+  反引号里的 `MAX_BLOCKS = 6` 被文档正则扫到，却在 consts 表里无此键。
+- 负向：`gate-probe.test.mjs` 把 README 的 `MAX_BLOCKS = 6` 改成 7 → 门红并输出
+  「MAX_BLOCKS = 7，而 scripts/stop-verify-hook.mjs 里是 6」；恢复后该违规消失。
+- 已知边界（如实记）：正则只收**纯数值赋值**形态；`const FOO: number = 1` 与
+  字符串字面量常量不在扫描范围（本仓当前零处，引入时需扩正则并补负向）。
+
+#### O4：8 项前提事实按**传入 root** 取数并绑全部同义形状
+
+- `check-claimed-numbers.mjs` 的 `planPremises.compute` 从 `import('./overwatch.mjs')`
+  （永远读检查器旁的本仓文件）改为 `import(pathToFileURL(join(root,'scripts','overwatch.mjs')))`。
+- `CLAIMS` 从 2 条扩到 8 条：README L66「N 项前提事实」/ L88「查 N 项前提 ·」/ L498「N 项前提自检」，
+  README-EN L69「N prerequisite facts」/ L92「· N prerequisites ·」/ L380「N-prerequisite self-check」，
+  CAPABILITIES L17、GUIDE L44。
+- `gate-claimed.test.mjs` 新增两条：夹具 `PLAN` 只有 2 项时 `actual` 必须是 2（root 取数）；
+  六文件八声明各写 7 → 八条 failure 各自落盘。
+- 负向：不修 root → 第一条的 `actual` 是 8 而不是 2；删掉新声明 → 八声明用例红。
+
+#### DF-061：`checkDocCommands` 恢复 `LIVING_DOCS` 并与 SKILL 取并集
+
+- 上一版把 `for (const relPath of LIVING_DOCS)` **替换**成只扫 SKILL，README 里
+  `--flag` 的校验整段消失（验收实测：README 写 `watch.mjs --no-such-flag-qa`，HEAD 报、上一版不报）。
+- 现在扫描范围 = `LIVING_DOCS` ∪ `discoverSkillFiles()`（相对路径统一 `/`）。
+- `gate-probe.test.mjs` 新增用例同时种两处违规（README 的坏 flag + 第二份 SKILL 的不存在脚本），
+  任一方向的回退都会让对应半条断言变红（两个方向的回退均实测过）。
+
+#### DF-067：脚本可达性对测试夹具的自声明口子
+
+- `checkScriptReachability` 增补：文件头带 `// @gate-test-fixture` 的脚本不参与判定。
+  没有它时 `gate-probe.test.mjs` 的 PROBE 用例被确定性打红（`zz-probe-allow.mjs`
+  只存在于测试副本，却被当「真孤儿」点名 —— 验收实测）。
+- 三份 `zz-probe-*` 夹具写入内容时带上该自声明。
+- 负向：`gate-probe.test.mjs` 新用例证明「无标记孤儿点名 / 有标记不点名」；
+  移除 `SCRIPT_REACHABILITY_EXEMPT` 的 `gen-width-table.mjs` → 真实门红点名该文件（临时副本实测）。
+
+#### DF-018 / DF-054：把「人工观察」换成会变红的测试
+
+- **DF-018**：`watch.mjs` 的回访探针路径从
+  `defaultStateDir(env).replace('Overwatch','projects')`（永远不存在的目录，回访全记成
+  「不再等待」）改为与正常等待探针同一条 `probeWaiting(join(root,'sessions'), { nowMs, projectsRoot })`。
+  `watch.test.mjs` 新增 3 条：记录写入、到期回访（真探 sessions 目录，含未到期不回访的对照）、
+  `--stats` 的 `suppressionErrorRate`。负向：删记录写入 / 禁用回访 / 改回旧探针路径 /
+  删指标段，各自红（均实测）。
+- **DF-054**：两个崩溃监听器原先引用 `startWatch` 作用域里不存在的 `state`
+  （ReferenceError 被监听器自己的 catch 吞掉），`healthCheck` 的 state-lost 检测引用不存在的
+  `stateDir`（同样被吞）。现在：崩溃时经 `loadState` 重读 state、`recordCrash()` 统一记录、
+  `healthCheck` 新增可选 `stateDir` 并在 `--health` / `--inbox` / doctor / TUI 两处共五处接线；
+  删除死字段 `notifiedStateLostAt` 与从未实现过的 `notificationSent`。
+  `watch.test.mjs` 新增 4 条：`recordCrash` 形状与截断、`loadState` 外来字段校验、
+  state-lost 判定与 formatHealth 文案、`lastCrash` 透传。负向：逐项撤回 → 对应红（均实测）。
+
+#### 测试基础设施：移除测试文件互 import、修复副本同步
+
+- `gate-probe.test.mjs` 不再 `import { syncTestCount, syncClaimedNumbers } from './dispatch-coverage.test.mjs'`
+  —— 该 import 让被导入文件的 3 条用例在 gate-probe 进程里再注册一遍
+  （验收实测：硬门注册 2195 / 实际执行 2198 的裂口）。gate-probe 的用例一律只锚
+  「与自己对象有关的那一行违规」，不再要求副本整体为绿，因此也不需要副本同步。
+- `dispatch-coverage.test.mjs`：`fixture()` 改 async 并 **await** `syncClaimedNumbers`
+  （上一版没 await，对照组拿着未同步的副本判红）；`syncClaimedNumbers` 的过滤从
+  `f.field`（findings 的 field 是 `fixed`/`open`，永远不等于 `findings`）改成按
+  `CLAIMS` 的 `quantity`；findings 替换改用 `findingsStats(dir)` 的整张表（failures 只带
+  单标量 `actual`，逐条重写会把 fixed/open 写成同一个数），并保留原文的分隔符
+  （中文 `、` / 英文 `, `）。
+
+#### 文档与台账对账
+
+- 13 处回归测试数 2187 → **2206**（README ×5 / README-EN ×5 / CLAUDE.md / docs/GUIDE.md /
+  `.github/workflows/validate.yml`；硬门「换成 linux 平台也是 2206 条」）。
+- README / README-EN 的结构硬门数 31 → **32**（`scriptReachability`），台账 fixed/open
+  93/13 → **98/8**（DF-018/054/055/061/067 转 fixed）。
+- `tasks/dev-findings.md` 的 DF-018/054/055/061/067 状态行去掉过时数字；处置段按实现
+  逐字复核（旧文里「`suppressionRevisitMs` 参数」「`observations.jsonl` 含 revisit」
+  「`notificationSent` 字段」「`source: <skillPath>` 字段」等不属实之处已改写）。
+
+#### 集成期收口（2026-12-13）
+
+- **`scriptReachability` 域位 universal → product**（红队复核 `[8]`，DF-051 复发形态）：
+  该检查的入口文本清单（README / CAPABILITIES / GUIDE / SKILL / 角色定义）与 CLI_SCRIPTS
+  名单都是本产品的形状；标成 universal 会让任何外部项目里「没写进我们文档的脚本」被判
+  「真孤儿」。`check-config.test.mjs` 新增一条双向用例（productRepo=false 不报 /
+  =true 必报）—— 把域位改回 universal，前半条当场红。
+- **O1 过滤器收口为单一点口径**：`checkSyntax` / `checkImportable` 的「点开头」判定原先
+  拆成两行（`.tmp-neg-` 一行是死分支，被点判定完全包含），且注释「既有行为」不实
+  （修前两处都不过滤点文件）。现在两处都收敛为同一个 `!f.startsWith('.')`，
+  注释与 DF-123 口径一致；`gate-probe.test.mjs` 的回退锚点同步（回退后旧版行为复现，
+  两条 O1 用例仍以「修前红 / 修后不红」为判据）。
+- 实测（本工作树，2026-12-13）：`node scripts/check-structure.mjs` exit 0
+  （32 项通过，2 处私有路径未跑）；`node --test scripts/` → tests 2206 / pass 2203 /
+  fail 0 / skip 3 / exit 0；`node scripts/check-links.mjs` → 174 份 .md、150 个相对链接、
+  0 断链。
+- **没做 / 没验证（如实记）**：① 崩溃通知没有用 `taskkill` 做真杀进程的端到端演练
+  （会真的弹通知并在本机留崩场），测试覆盖的是监听器调用的组成件；② DF-018 的 300 秒
+  门槛取值仍无长期真实语料支撑，本轮只验证机制；③ 外部项目上 `scriptReachability`
+  跳过后的实际体验只有合成夹具（陌生项目 + 一个未引用脚本）覆盖，没有拿真实的第三方
+  项目试跑。
+
 ### 2026-12-12 扫尾加固批：DF-123 flake 收口、writeMarker 探针沙箱化、DF-115 回落判据、rules/spec-adr 摘除、论据数字扩绑、editorconfig 脱敏，测试数 2179 → 2187
 
 本条集成六项任务（T1–T6），修法与负向证据分述如下。

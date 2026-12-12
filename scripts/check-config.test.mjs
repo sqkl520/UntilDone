@@ -473,6 +473,26 @@ test('DF-051 正向对照：productRepo=true 时同一个陌生项目必须重�
   } finally { rmSync(d, { recursive: true, force: true }); }
 });
 
+test('DF-051 域位复核 · scriptReachability 是 product 域：外部项目的未引用脚本不报「真孤儿」，本仓自检才报', () => {
+  // 红队复核（2026-12-12）：scriptReachability 的判据绑着**本仓的**入口文本清单与
+  // CLI_SCRIPTS 名单。若标成 universal，任何外部项目里「没写进 README 的脚本」都会
+  // 被判成真孤儿 —— 那是 DF-051 的复发形态（要求对方长成我们的样子）。
+  // 两个方向各测一次：productRepo=false 时不得出现；=true 时（本仓自检形态）必须点名。
+  const d = makeAlienProject();
+  try {
+    writeFileSync(join(d, 'scripts', 'qa-standalone.mjs'),
+      '// 外部项目自己的脚本：README 没提它，也没被别的模块 import。\nexport function qaStandalone() { return 1; }\n');
+    const off = violationLines(runGate(d).out);
+    assert.ok(!off.some((l) => l.includes('qa-standalone.mjs') && l.includes('真孤儿')),
+      `productRepo=false 时外部项目的未引用脚本被当成了真孤儿（DF-051 复发）：\n${off.join('\n')}`);
+    mkdirSync(join(d, '.untildone'), { recursive: true });
+    writeFileSync(join(d, '.untildone', 'checks.json'), JSON.stringify({ productRepo: true }, null, 2));
+    const on = violationLines(runGate(d).out);
+    assert.ok(on.some((l) => l.includes('qa-standalone.mjs') && l.includes('真孤儿')),
+      `productRepo=true（本仓自检）时孤儿脚本没被点名 —— scriptReachability 本体没接上：\n${on.join('\n')}`);
+  } finally { rmSync(d, { recursive: true, force: true }); }
+});
+
 // ── 8. 硬门不在被检查的项目里留垃圾（DF-050 的另一半）──────────────
 
 test('DF-050 跑门前后，陌生项目的 git status 必须干净（不留 tasks/runs 之类的垃圾）', () => {

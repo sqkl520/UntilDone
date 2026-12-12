@@ -33,6 +33,7 @@ import {
   requestIdTime, lastTimelineStateTime, resolveJobEventTime, BLOCKED_MAX_AGE,
   readLogHealth, logHealthPath, LOG_HEALTH_FILE,
   convergeBySession, runAskedScanInChild, checkSingleton, readProcWitnessDetailed,
+  recordCrash,
 } from './watch.mjs';
 import {
   makeNonce, livenessEndpoint, startLivenessServer, probeLiveness, parseBeatFrame, stateOfErrorCode,
@@ -4129,4 +4130,169 @@ test('DF-099 反向：时间可判且差太多时，仍然要判 reused（别为
   assert.equal(v.alive, false, '启动时刻差 4 天，必须判「不是这个进程」');
   assert.equal(v.verdict, 'reused',
     `时间对得上才该放过；差 4 天必须 reused，实际 ${v.verdict}`);
+});
+
+// ── DF-018：抑制记录、回访与抑制错误率（2026-12-12 补的真实负向用例）─────
+//
+// 验收结论：原修法只有「--stats 字段有没有」的人工观察，撤回修法没有任何测试变红。
+// 下面三条把机制的三段各自钉住，任何一段被撤回，对应测试红：
+//   ① dispatchCandidates 把被时间门抑制的候选写进 state.suppressionLog；
+//   ② runTick 到期回访并写 revisit.stillWaiting（探针必须真的读到 sessions 目录）；
+//   ③ observationStats / formatStats 从 state.json 算出并打印 suppressionErrorRate。
+
+test('DF-018 · 被时间门抑制的候选写入 state.suppressionLog（candidateId / at / why / sessionId / state / kind）', async () => {
+  const state = emptyState();
+  const now = Date.now();
+  const classify = () => ({ kind: 'UNCLASSIFIABLE', classify: 'ok', idleSec: 10, sessionId: 's1' });
+  const r = await dispatchCandidates(
+    [{ sessionId: 's1', state: 'STOPPED', reason: 'novelty=0.1', idleSec: 10, project: 'p' }],
+    { state, classify, nowMs: now, notifier: async () => { throw new Error('不该发通知'); }, unclassifiableMinIdle: 300 },
+  );
+  assert.equal(r.sent.length, 0, '候选应当被时间门抑制（本用例前提）');
+  assert.equal(state.suppressionLog.length, 1, '被抑制的候选没有写进 suppressionLog —— DF-018 的记录段被撤回了');
+  const e = state.suppressionLog[0];
+  assert.equal(e.sessionId, 's1');
+  assert.equal(e.state, 'STOPPED');
+  assert.equal(e.kind, 'UNCLASSIFIABLE');
+  assert.equal(e.why, 'unclassifiable-too-recent');
+  assert.equal(e.candidateId, 's1|STOPPED|novelty=0.1');
+  assert.equal(e.at, new Date(now).toISOString());
+});
+
+test('DF-018 · runTick 对超过门槛的抑制记录回访，写 revisit.stillWaiting（真探 sessions 目录）', async () => {
+  const dir = tmp();
+  const claude = tmp();
+  try {
+    const now = Date.now();
+    mkdirSync(join(claude, 'sessions'), { recursive: true });
+    mkdirSync(join(claude, 'projects'), { recursive: true });
+    // 两个会话：一个仍在等待；一个已经不在等（sessions 里对应记录不是 waiting）。
+    writeFileSync(join(claude, 'sessions', 'w1.json'), JSON.stringify({
+      sessionId: 'sess-still', status: 'waiting', waitingFor: 'input needed',
+      statusUpdatedAt: now, cwd: '/tmp/proj',
+    }));
+    writeFileSync(join(claude, 'sessions', 'w2.json'), JSON.stringify({
+      sessionId: 'sess-gone', status: 'running', statusUpdatedAt: now, cwd: '/tmp/proj',
+    }));
+    mkdirSync(dir, { recursive: true });
+    const seeded = emptyState();
+    seeded.suppressionLog = [
+      { candidateId: 'sess-still|STOPPED|r1', at: new Date(now - 10 * MIN).toISOString(), why: 'unclassifiable-too-recent', sessionId: 'sess-still', state: 'STOPPED', kind: 'UNCLASSIFIABLE' },
+      { candidateId: 'sess-gone|STOPPED|r2', at: new Date(now - 10 * MIN).toISOString(), why: 'unclassifiable-too-recent', sessionId: 'sess-gone', state: 'STOPPED', kind: 'UNCLASSIFIABLE' },
+      { candidateId: 'sess-young|STOPPED|r3', at: new Date(now - MIN).toISOString(), why: 'unclassifiable-too-recent', sessionId: 'sess-young', state: 'STOPPED', kind: 'UNCLASSIFIABLE' },
+    ];
+    saveState(dir, seeded);
+    await runTick({
+      dir, claudeDir: claude, nowMs: now, notifier: async () => {},
+      logger: { info: () => {}, warn: () => {}, error: () => {} },
+      scan: async () => ({ sessions: [], elapsedMs: 1, exitCode: 0 }),
+    });
+    const saved = JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8'));
+    const still = saved.suppressionLog.find((e) => e.sessionId === 'sess-still');
+    const gone = saved.suppressionLog.find((e) => e.sessionId === 'sess-gone');
+    const young = saved.suppressionLog.find((e) => e.sessionId === 'sess-young');
+    assert.ok(still && still.revisit, '到期的抑制记录没有 revisit —— 回访段被撤回了');
+    assert.equal(still.revisit.stillWaiting, true,
+      '回访读不到仍在等待的会话 —— 探针路径不对（上一版拼的路径永远不存在，回访全记成「不再等待」）');
+    assert.equal(still.revisit.state, 'WAITING');
+    assert.ok(gone && gone.revisit, '不在等的会话也要有 revisit（判成 false 是结论，不是没回访）');
+    assert.equal(gone.revisit.stillWaiting, false);
+    assert.equal(young.revisit, undefined, '未到门槛的抑制记录不许提前回访（5 分钟门槛被撤回了？）');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(claude, { recursive: true, force: true });
+  }
+});
+
+test('DF-018 · observationStats 从 state.json 算 suppressionErrorRate，formatStats 打印（--stats 字段）', () => {
+  const dir = tmp();
+  try {
+    // 观察日志至少一行：observationStats 在无行时提前返回，指标保持 null。
+    writeFileSync(join(dir, 'observations.jsonl'), JSON.stringify({
+      ts: new Date().toISOString(), sessionId: 's', state: 'STOPPED', kind: 'UNCLASSIFIABLE', idleSec: 10, notified: false,
+    }) + '\n');
+    saveState(dir, {
+      ...emptyState(),
+      suppressionLog: [
+        { candidateId: 'a', at: new Date().toISOString(), why: 'unclassifiable-too-recent', sessionId: 's1', state: 'STOPPED', kind: 'UNCLASSIFIABLE', revisit: { at: new Date().toISOString(), stillWaiting: true, state: 'WAITING' } },
+        { candidateId: 'b', at: new Date().toISOString(), why: 'unclassifiable-too-recent', sessionId: 's2', state: 'STOPPED', kind: 'UNCLASSIFIABLE', revisit: { at: new Date().toISOString(), stillWaiting: false, state: 'UNKNOWN' } },
+        { candidateId: 'c', at: new Date().toISOString(), why: 'unclassifiable-too-recent', sessionId: 's3', state: 'STOPPED', kind: 'UNCLASSIFIABLE' },
+      ],
+    });
+    const st = observationStats(dir);
+    assert.equal(st.suppressionTotal, 3, 'suppressionTotal 没读到 —— 指标段被撤回了');
+    assert.equal(st.suppressionRevisited, 2, 'suppressionRevisited 没读到');
+    assert.equal(st.suppressionErrorRate, 0.5, 'suppressionErrorRate 应为 1/2');
+    const text = formatStats(st, { minIdleSec: 300 });
+    assert.match(text, /抑制错误率：50\.0%（2 条回访中 1 条仍在等待，共 3 条被抑制）/,
+      '--stats 没有打印抑制错误率');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ── DF-054：崩溃现场记录与 state-lost 检测（2026-12-12 补的真实负向用例）──
+//
+// 验收结论：原修法的两个监听器引用了作用域里不存在的 `state`（ReferenceError 被
+// 自己的 catch 吞掉），state-lost 检测引用了不存在的 `stateDir`（同样被吞）——
+// 「记录现场」「通知」「state-lost」三件事一件都没发生过，而台账只有人工观察。
+// 下面四条把可测的部分钉死：记录形状 / 外来文件校验 / state-lost 判定 / 透传。
+
+test('DF-054 · recordCrash：写 lastCrash、最新在前、最多 5 条、字符串异常也能记', () => {
+  const state = emptyState();
+  for (let i = 0; i < 7; i++) {
+    recordCrash(state, new Error(`boom-${i}`), { nowMs: Date.now() + i });
+  }
+  assert.equal(state.lastCrash.length, 5, 'lastCrash 超过 5 条没有截断');
+  assert.equal(state.lastCrash[0].message, 'boom-6', '最新一条必须在前');
+  assert.match(state.lastCrash[0].stack, /boom-6/);
+  assert.ok(state.lastCrash[0].at, 'at 必须是 ISO 时间');
+  assert.ok(Array.isArray(state.lastCrash[0].stateSnapshot.notifiedKeys));
+  assert.equal(typeof state.lastCrash[0].stateSnapshot.budgetSent, 'number');
+  const s2 = emptyState();
+  recordCrash(s2, 'plain-string-failure');
+  assert.equal(s2.lastCrash[0].message, 'plain-string-failure', '非 Error 的 rejection 理由也要能记');
+  assert.equal(s2.lastCrash[0].stack, null);
+});
+
+test('DF-054 · loadState 校验外来 lastCrash / suppressionLog（非数组置空、超 5 条截断）——坏文件不许把 --health 炸掉', () => {
+  const dir = tmp();
+  try {
+    writeFileSync(join(dir, 'state.json'), JSON.stringify({
+      lastCrash: 'not-an-array', suppressionLog: { bad: true }, notified: {}, budget: { sentLog: [], perSession: {} },
+    }));
+    const { state } = loadState(dir, { nowMs: Date.now() });
+    assert.deepEqual(state.lastCrash, [], '非数组 lastCrash 必须被置空（否则 --health 迭代它会抛）');
+    assert.deepEqual(state.suppressionLog, [], '非数组 suppressionLog 必须被置空');
+    writeFileSync(join(dir, 'state.json'), JSON.stringify({
+      lastCrash: Array.from({ length: 9 }, (_, i) => ({ at: `t${i}`, message: 'm' })), notified: {}, budget: {},
+    }));
+    const s2 = loadState(dir, { nowMs: Date.now() }).state;
+    assert.equal(s2.lastCrash.length, 5, 'loadState 没有把外来 lastCrash 截断到 5 条');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('DF-054 · healthCheck（传 stateDir）检测 state-lost：见证有保存但 state.json 不在 → stateLost=true 且 formatHealth 说得出', async () => {
+  const dir = tmp();
+  try {
+    // 先真写一次见证（saves >= 1），不建 state.json —— 正是「状态目录被清空」的现场。
+    writeWitness(dir, { nowMs: Date.now() });
+    const w = readWitness(dir);
+    assert.ok(w && w.saves > 0, '见证没写成功 —— 夹具前提失效');
+    const r = await healthCheck({}, { nowMs: Date.now(), stateDir: dir });
+    assert.equal(r.stateLost, true, 'state-lost 没被检出（stateDir 没传进 healthCheck，或被 catch 吞了）');
+    assert.match(formatHealth(r), /状态目录丢失（state-lost）/, 'formatHealth 说不出 state-lost');
+    // 对照：state.json 在 → 不算丢失。
+    saveState(dir, emptyState());
+    const r2 = await healthCheck({}, { nowMs: Date.now(), stateDir: dir });
+    assert.equal(r2.stateLost, false, 'state.json 存在却仍报丢失 —— 判据过宽');
+    // 对照：不传 stateDir 的调用方（旧签名兼容）→ 不检测、也不许抛。
+    const r3 = await healthCheck({}, { nowMs: Date.now() });
+    assert.equal(r3.stateLost, false);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('DF-054 · healthCheck 透传 lastCrash（崩溃现场在 --health 输出里可见）且不负责通知', async () => {
+  const crash = { at: new Date().toISOString(), message: 'SIGABRT 现场', stack: null };
+  const r = await healthCheck({ lastCrash: [crash] }, { nowMs: Date.now() });
+  assert.deepEqual(r.lastCrash, [crash], 'lastCrash 没有透传 —— 崩溃现场在 --health 里不可见');
+  assert.equal(r.notificationSent, undefined, 'healthCheck 是只读判据，不该承担通知（通知在崩溃兜底与输出层）');
 });
