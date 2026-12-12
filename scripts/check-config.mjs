@@ -49,8 +49,27 @@ export const CONFIG_ENV = 'UNTILDONE_CHECKS';
 /** 默认值 = **本仓库现状**，逐字。改这里就必须同步改 `.untildone/checks.json`，
  *  否则 `check-config.test.mjs` 的「本仓自检」会红。 */
 export const DEFAULTS = Object.freeze({
-  /** 可发布区：出现本机绝对路径即为违规。只在「目录存在」时扫。 */
-  publishedDirs: ['docs', 'templates', 'rules', 'scripts', 'spec-adr'],
+  /** 可发布区：出现本机绝对路径即为违规。只在「目录存在」时扫。
+   *
+   *  ## `rules` / `spec-adr` 为什么不在这里（2026-12-12 决断，T4）
+   *
+   *  两个名字是从参考项目继承来的：那个项目用 `rules/` 放规则、`spec-adr/` 放
+   *  规格决策。本仓库**从未有过这两个目录**（git 历史实测：无任何提交创建过），
+   *  它们在名单上的唯一效果是每次跑门都输出两行「可发布目录 rules/ 不存在，
+   *  未扫」—— 「31 条全部通过」永远带着 2 处未覆盖的尾巴。
+   *
+   *  两条路里选了摘除而不是建目录：
+   *    · ADR 职能已由 `docs/adr/` 承担（现行 5 份，被 livingDocs 逐份核），
+   *      新建 `spec-adr/` 与它职能重复 —— 「同一件事有第二个答案」正是本仓
+   *      反复吃亏的形态；
+   *    · 本仓没有任何文档定义 `rules/` 里该有什么，建不出「与仓库现行事实
+   *      一致」的真实内容，空壳目录只会把消红伪装成覆盖。
+   *  摘除的代价（如实记）：这两个名字同时是**第三方项目**的「若存在就扫」
+   *  声明 —— 摘除后，沿用旧默认值的外部项目里这两个目录不再被 absolutePaths
+   *  扫描。要扫回来的项目在 `.untildone/checks.json` 写回即可（配置键仍在）。
+   *  本仓的绊线（`gitignoreFatal` 里的 `rules`，拦「.gitignore 整目录排除
+   *  产品本体」）**不受影响**，那是另一张表。 */
+  publishedDirs: ['docs', 'templates', 'scripts'],
   /** 私有区：允许出现本机路径，但必须被 `.gitignore` 排除。 */
   privatePaths: ['tasks/runs', 'local', '.claude/settings.local.json', 'CLAUDE.local.md'],
   /** 运行台账的落点。**必须在 `privatePaths` 里**（下面的校验会核这条），

@@ -250,7 +250,11 @@ test('回退：CLI 不再把 roles 传进 spec → 覆盖立刻失效（这条�
     const anchor = '      roles,\n';
     assert.equal(src.split(anchor).length - 1, 1, '源码里 `roles,` 那一行应当唯一');
     const mutated = src.replace(anchor, '      // 回退：不传注册表\n');
-    const target = join(ROOT, 'scripts', `.neg-ovr-${process.pid}.mjs`);
+    // 落在 scripts/ 下供相对 import；名字带 `.tmp` 让它进不了整仓复制型测试的
+    // 复制窗口（他们的 filter 统一排除 `/.tmp` 段，DF-123）。残留的兜底有两层：
+    // `.gitignore` 的 `.tmp-*` 兜 git 侧；`countFiles` 跳过点开头文件兜门的论据
+    // 对账侧（DF-123 第二层收口）—— 测试被杀时 finally 不执行，残留必现。
+    const target = join(ROOT, 'scripts', `.tmp-neg-ovr-${process.pid}.mjs`);
     writeFileSync(target, mutated, 'utf8');
     try {
       const p = makeProject(dir, { executorFrontmatter: 'forbiddenContext: self_assessment' });

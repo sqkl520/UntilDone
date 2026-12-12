@@ -26,7 +26,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
@@ -220,5 +220,119 @@ test('探针机制 · PROBE_THROW_ALLOW 豁免的条目不进 failures 但必须
     const viol2 = violationLines(res2.out);
     assert.ok(viol2.some((l) => /zz-probe-allow|allow-fixture/.test(l)),
       `撤销豁免后违规里没有点名夹具：\n${viol2.join('\n')}`);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ── (e) writeMarker 探针沙箱化（2026-12-12，T2）────────────────────────
+
+/** 把 writeMarker 探针改回**字符串路径参数、且不在 SANDBOX_ARGS** 的旧形态。
+ *
+ *  缺陷原样（2026-12-11 实录）：`PROBE_ARGS.writeMarker` 喂
+ *  `/nonexistent-ow-probe/.claude/.ow-read-done` —— 路径是**字符串实参**，
+ *  env 强制机制（只覆盖对象参数上的 `env` 键）拦不住它，`writeMarker` 内部
+ *  `mkdirSync(dirname, recursive)` 每次跑门都在进程当前盘的盘根重建该目录。
+ *
+ *  副本里用**相对路径**的 canary（与缺陷同构：字符串、不走 env 强制、不落
+ *  `_sandbox`）：门子进程的 cwd 是副本根，相对路径就落进副本内 —— 可断言、
+ *  自动清理，不需要碰任何盘根。canary 名字点开头，避免被任何扫描误当内容。 */
+const CANARY = '.pwg-escape-canary';
+
+test('writeMarker 探针 · 字符串路径参数（不在 SANDBOX_ARGS）会写出沙箱 —— 旧缺陷以可见形态回归', () => {
+  const dir = fixture();
+  try {
+    const before = readGate(dir);
+    // 从 SANDBOX_ARGS 摘除 writeMarker（它有写副作用，移出沙箱表 = 失去表位保证），
+    // 再在 PROBE_ARGS 里以旧形态登记 —— 用相对 canary 路径。
+    const sandboxAnchor = '  writeMarker: \'[_join(_sandbox, "pwg", ".claude", ".ow-read-done"), { sessionId: "probe" }]\',';
+    const probed = before.replace(sandboxAnchor, '')
+      .replace("  renderPng: '[]',", `  renderPng: '[]',\n  writeMarker: '["${CANARY}/.claude/.ow-read-done", { sessionId: "probe" }]',`);
+    assert.notEqual(probed, before, '没有匹配到 SANDBOX_ARGS 的 writeMarker 行 —— 本用例的前提失效了');
+    writeGate(dir, probed);
+
+    const res = runGate(dir);
+    // 探针本身不炸（writeMarker 对可写路径返回 data）—— 这正是旧缺陷的形态：
+    // 门照常跑完，而盘上多了一个门自己写的文件。判据不是门整体绿不绿（副本
+    // 可能因为与本用例无关的数字对账而红，见用例 (d) 的注），是两件事：
+    //   · 违规一节里没有 writeMarker 探针的失败（探针真的跑成了，不是没跑）；
+    //   · canary 落在沙箱外（副本根），证明字符串路径参数写穿了 env 强制。
+    const viol = violationLines(res.out);
+    assert.ok(!viol.some((l) => /writeMarker|pwg-escape-canary/.test(l) && /失败/.test(l)),
+      `writeMarker 探针在旧形态下没有跑成 —— 无法证明「写了沙箱外」：\n${viol.join('\n')}\n${res.out.slice(-800)}`);
+    assert.ok(existsSync(join(dir, CANARY, '.claude', '.ow-read-done')),
+      `canary 没有落盘 —— 相对路径参数没有写出门的沙箱，前提不成立\n${res.out.slice(-800)}`);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('writeMarker 探针 · 登记在 SANDBOX_ARGS（现行为）时不落 canary —— 表位保证的正向对照', () => {
+  const dir = fixture();
+  try {
+    // 未改动的副本：writeMarker 在 SANDBOX_ARGS 里，探针写进 mkdtemp 的沙箱
+    // （探针进程退出时自删）。副本内不应出现 canary，也不应在副本里留下任何
+    // .ow-read-done（唯一的写路径在沙箱里）。
+    const src = readGate(dir);
+    assert.match(src, /writeMarker: '\[_join\(_sandbox,/,
+      'writeMarker 不在 SANDBOX_ARGS —— 沙箱化被移除了，本用例守的表位没了');
+    const res = runGate(dir);
+    assert.ok(!existsSync(join(dir, CANARY)), '副本里出现了 canary —— 探针写出了沙箱');
+    // 门整体红绿不进判据（副本可能因与本用例无关的数字对账而红），
+    // 但探针失败必须没有：探针炸了的话「没写 canary」是假证据。
+    const viol = violationLines(res.out);
+    assert.ok(!viol.some((l) => /writeMarker/.test(l) && /失败/.test(l)),
+      `writeMarker 探针在现行为下失败 —— 正向对照失效：\n${viol.join('\n')}\n${res.out.slice(-800)}`);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ── (f) DF-115 非 git 副本的回落判据（2026-12-12，T3）──────────────────
+
+/** git archive 解包副本：天然非 git（无 .git），`gitIgnoresPrivateDir()` 问 git
+ *  得 status 128 → 回落展开判据。与 fixture()（cpSync 复制）的区别：形态更接近
+ *  「发布包」，且 `tasks/runs` 只带 .gitkeep（archive 里的真实内容）。
+ *
+ *  **archive 的是 HEAD，被判的是工作树**：解包后把被测的两份源码（硬门本体与
+ *  它的形状配置模块）从工作树盖进去 —— 本用例守的是**未提交的修改**，archive
+ *  里没有它们。`.untildone/checks.json` 同盖，让副本跑的也是现行配置。 */
+function archiveFixture() {
+  const dir = mkdtempSync(join(tmpdir(), 'ow-probe-arch-'));
+  const tar = spawnSync('git', ['archive', 'HEAD'], { cwd: REPO, maxBuffer: 1 << 28 });
+  assert.equal(tar.status, 0, `git archive 失败：${tar.stderr && tar.stderr.toString()}`);
+  const untar = spawnSync('tar', ['-x', '-C', dir], { input: tar.stdout });
+  assert.equal(untar.status, 0, `tar 解包失败：${untar.stderr && untar.stderr.toString()}`);
+  for (const f of ['check-structure.mjs', 'check-config.mjs']) {
+    cpSync(join(REPO, 'scripts', f), join(dir, 'scripts', f));
+  }
+  cpSync(join(REPO, '.untildone', 'checks.json'), join(dir, '.untildone', 'checks.json'));
+  return dir;
+}
+
+test('DF-115 · 非 git 副本里 .gitignore 完好时，tasks/runs 不再误报「未排除」（回落判据展开 glob）', () => {
+  const dir = archiveFixture();
+  try {
+    // archive 里 tasks/runs 只有 .gitkeep（gitignore 生效过的痕迹），判据对象在盘上。
+    assert.ok(existsSync(join(dir, 'tasks', 'runs', '.gitkeep')), '副本缺 tasks/runs/.gitkeep —— 夹具前提失效');
+    assert.ok(!existsSync(join(dir, '.git')), '副本带着 .git —— archiveFixture 失效，测的就不是非 git 回落了');
+    const res = runGate(dir);
+    const viol = violationLines(res.out);
+    assert.ok(!viol.some((l) => /\[tasks\/runs\]/.test(l)),
+      `非 git 副本仍误报 tasks/runs —— 回落判据没展开 glob：\n${viol.join('\n')}\n${res.out.slice(-800)}`);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('DF-115 · 非 git 副本里种真 gitignore 违规（删规则 + 真台账文件）→ 门仍要红（不许修成全放行）', () => {
+  const dir = archiveFixture();
+  try {
+    // 负向的一半：把 `tasks/runs/*` 与 `!tasks/runs/.gitkeep` 两条规则删掉，
+    // 再放一个真实台账文件 —— 回落判据必须报出「未排除」，与 git 回路同判。
+    const gi = join(dir, '.gitignore');
+    writeFileSync(gi, readFileSync(gi, 'utf8')
+      .replace(/^tasks\/runs\/\*\r?\n/m, '')
+      .replace(/^!tasks\/runs\/\.gitkeep\r?\n/m, ''));
+    assert.ok(!/^tasks\/runs\/\*$/m.test(readFileSync(gi, 'utf8')), '规则没删掉 —— 夹具前提失效');
+    mkdirSync(join(dir, 'tasks', 'runs', 'x', 'ledgers'), { recursive: true });
+    writeFileSync(join(dir, 'tasks', 'runs', 'x', 'ledgers', 'a.json'), '{"fake":"ledger"}\n');
+
+    const res = runGate(dir);
+    const viol = violationLines(res.out);
+    assert.ok(viol.some((l) => /\[tasks\/runs\] 私有路径未在 \.gitignore 中排除/.test(l)),
+      `种了真 gitignore 违规门却没红（回落判据被修成了放行）：\n${viol.join('\n')}\n${res.out.slice(-800)}`);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

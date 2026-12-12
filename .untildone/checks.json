@@ -2,9 +2,7 @@
   "publishedDirs": [
     "docs",
     "templates",
-    "rules",
-    "scripts",
-    "spec-adr"
+    "scripts"
   ],
   "privatePaths": [
     "tasks/runs",

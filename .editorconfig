@@ -3,7 +3,7 @@
 # 用法：把本文件复制到目标仓库**根目录**，改名为 `.editorconfig`。
 #
 # 这份文件只负责两件事，**不负责格式化存量代码**：
-#   1) 把已经定下的行尾/编码约定钉死，别让编辑器悄悄改掉（PROJECT-RULES §3.4.1 / §3.4.2）
+#   1) 把已经定下的行尾/编码约定钉死，别让编辑器悄悄改掉
 #   2) 让新写的代码在第一次提交前就长得像格式化器的输出，省掉一次返工
 #
 # 为什么它风险最低：`.editorconfig` 只在**保存文件时**起作用，
@@ -11,9 +11,9 @@
 # 依据：本项目「存量代码用基线 + 棘轮，不整仓 reformat」的采纳策略。
 #
 # ⚠ 不要照抄到所有仓库——先看这个仓库的产物跑在什么上：
-#   · 产物给 PowerShell 5.1 / cmd 跑、整包约定 CRLF 的仓库（如 thunderbackup-repo），
-#     把下面 [*] 的 end_of_line 改成 crlf，否则与包内约定冲突（§9.3.1 已记过这个坑）。
-#   · 上游 fork（rea、new-happy-api）不要加本文件，会与上游永久冲突。
+#   · 产物给 PowerShell 5.1 / cmd 跑、整包约定 CRLF 的仓库，
+#     把下面 [*] 的 end_of_line 改成 crlf，否则编辑器存出的 LF 会与包内 CRLF 约定冲突。
+#   · 有活跃上游的 fork 不要加本文件，会与上游永久冲突。
 
 root = true
 
@@ -58,12 +58,12 @@ indent_size = 4
 [*.{c,cc,cpp,cxx,h,hpp,hxx}]
 indent_size = 4
 
-# PowerShell：4 空格。行尾必须是 CRLF——与 §3.4.1 的 `.gitattributes` 模板一致
+# PowerShell：4 空格。行尾必须是 CRLF——与 `.gitattributes` 模板一致
 # （`*.ps1 text eol=crlf`）。这里如果不写 crlf，就会与 .gitattributes 打架：
 # 编辑器按 LF 存、git 按 CRLF 入库，每次提交都在制造行尾噪音。
 #
-# 三种扩展名都要写：实测 BackupStudio / Overwatch / sessionvault 的 .gitattributes
-# 都声明了 `*.psm1 text eol=crlf`（PowerShell 模块文件），只写 *.ps1 会漏掉它们。
+# 三种扩展名都要写：多个仓库的 .gitattributes 实测都声明了
+# `*.psm1 text eol=crlf`（PowerShell 模块文件），只写 *.ps1 会漏掉它们。
 [*.{ps1,psm1,psd1}]
 indent_size = 4
 end_of_line = crlf

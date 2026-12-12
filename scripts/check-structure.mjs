@@ -249,6 +249,105 @@ function isGitignored(path) {
   });
 }
 
+/** gitignore 规则（**一条**）→ 匹配函数。只在非 git 副本的回落路径里用（DF-115）。
+ *
+ *  `isGitignored()` 不展开 glob：`tasks/runs/*` 对 `tasks/runs` 与 `tasks/runs/.probe`
+ *  都判 false，而那条规则在 git 眼里**确实**忽略目录内的一切 —— 非 git 副本里它
+ *  因此误报一条红（2026-12-12 实测：git archive 解包副本跑门，exit 1，
+ *  `[tasks/runs] 私有路径未在 .gitignore 中排除`）。
+ *
+ *  这里实现的是 gitignore(5) 里本仓库实际用到的形状（见 `.gitignore` 全部 22 条
+ *  有效规则的枚举）：字面、尾 `/`（目录规则）、`*`（段内通配，不跨 `/`）、
+ *  双星（整段前缀与段中形态，2026-12-12 实测均与 git 语义一致）、
+ *  前导 `!`（取反）、前导 `/`（锚定根）。取反按 git 语义
+ *  **后规则胜**，所以从后往前找第一条命中的规则。`?` 与 `[...]` 不展开
+ *  （`?` 转义成字面问号——不转义它会是正则量词，产生假绿；`[...]` 按字面
+ *  方括号匹配），保守方向的命中面见下方 `isGitignoredFallback()` 的注释。 */
+function compileGitignoreRule(rule) {
+  let negate = false;
+  let r = rule;
+  if (r.startsWith('!')) { negate = true; r = r.slice(1); }
+  r = r.replace(/^\//, '');                       // 前导 / 锚定根（本仓所有规则都是根锚定）
+  const dirOnly = r.endsWith('/');
+  if (dirOnly) r = r.slice(0, -1);
+  // 双星前缀：git 语义 = 任意层（含零层）。
+  if (r.startsWith('**/')) {
+    const re = globSegToRe(r.slice(3));
+    return { negate, dirOnly, test: (p) => re.test(p) || p.split('/').some((_, i, a) => re.test(a.slice(i).join('/'))) };
+  }
+  const re = globSegToRe(r);
+  if (dirOnly) {
+    return { negate, dirOnly, test: (p) => p === r || p.startsWith(r + '/') };
+  }
+  // 无尾 / 的普通规则：命中路径本身；若规则不含 /，git 语义还会命中**任意层**的
+  // 同名段（如 `*.log`、`Thumbs.db`）。本仓根级规则都按根锚定处理 —— 私有路径
+  // 判定只喂根相对路径，两种语义在这里同解。
+  return { negate, dirOnly, test: (p) => re.test(p) || (!r.includes('/') && p.split('/').some((seg) => re.test(seg))) };
+}
+
+/** 一段 gitignore 模式 → 正则。`*` 不跨 `/`；双星跨（只在整段或段间出现）。
+ *  `?` 在 gitignore(5) 里是「恰好一个非 `/` 字符」，与 `[abc]` 同属**未支持的形状**：
+ *  这里不展开它，只把它转义成字面问号（`?` 在正则里是量词，不转义会把
+ *  `local?x` 匹配成 `localx` —— 假绿方向，2026-12-12 红队实测复现过）。
+ *  字面 `?` 几乎不可能是本仓规则的本意；判 false 的保守方向由编译后的
+ *  正则**不命中**来给出，而不是在转义集里漏掉它。 */
+function globSegToRe(pat) {
+  const esc = pat
+    .replace(/[.+^${}()|[\]\\?]/g, '\\$&')
+    .replace(/\*\*\//g, '\u0000')
+    .replace(/\*\*/g, '\u0001')
+    .replace(/\*/g, '[^/]*')
+    .replace(/\u0000/g, '(?:.*/)?')
+    .replace(/\u0001/g, '.*');
+  return new RegExp('^' + esc + '$');
+}
+
+/** 非 git 副本的回落判据（DF-115）：按 gitignore(5) 的**本仓用到的形状**展开规则，
+ *  后规则胜（含取反）。返回 true = 有一条规则忽略它（或它的父目录链）。
+ *
+ *  ## 判「目录里的东西」而不是「目录名」
+ *
+ *  `.gitignore` 写 `tasks/runs/*` 时，git 对 `tasks/runs` 本身答「不忽略」、对
+ *  里面任何东西答「忽略」。私有路径规矩的目的是**后者**（别被 `git add -A`
+ *  带进去），所以对目录形态的私有路径，探针一个子路径 `<p>/.probe` 去匹配 ——
+ *  与 git 回路里 `gitIgnoresPrivateDir()` 问的是同一个问题。
+ *
+ *  ## 覆盖边界（如实声明，2026-12-12 红队复核后修正）
+ *
+ *  本仓 22 条有效规则只用到：字面、`dir/`、`dir/*`、`*.ext`、`前缀*`、`!file`、
+ *  `.claude/.ow-*` 这类段内通配；双星的整段前缀与段中形态实测与 git 语义一致。
+ *  `?`、`[...]` 两种单字符形状**不展开**：`?` 被转义成字面问号
+ *  （不转义它会是正则量词——`local?x` 对 `localx` 假绿，红队实测复现过），
+ *  字面问号之外的路径判 false = 保守方向；`[...]` 同样只按字面方括号匹配。
+ *  git 环境里这条函数不被调用 —— 判据始终以 `git check-ignore` 为权威，
+ *  这里只是非 git 副本里「问不了 git」时的最好近似。 */
+function isGitignoredFallback(p) {
+  const gi = join(ROOT, '.gitignore');
+  if (!existsSync(gi)) return false;
+  const lines = readFileSync(gi, 'utf8').split('\n').map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
+  // 先试路径本身，再试「子路径探针」形态：目录规则 `tasks/runs/*` 对目录本身
+  // 不命中（git 同样答 1），但对目录内的东西命中 —— 私有路径判的是后者。
+  const base = p.replace(/[\/]+$/, '');
+  const segs = base.split('/');
+  // 候选 = 路径本身 + 全部祖先前缀 + 子路径探针。祖先前缀是 git 语义的另一半：
+  // 规则命中某个父目录时，里面的东西全部被忽略（`tasks/runs/*` 命中
+  // `tasks/runs/x`，于是 `tasks/runs/x/ledgers/a.json` 也进不了仓库）——
+  // 单段 `*` 的正则只会命中 `tasks/runs/x` 这一层，祖先链补上深层。
+  const candidates = [];
+  for (let i = 1; i <= segs.length; i++) candidates.push(segs.slice(0, i).join('/'));
+  candidates.push(base + '/.probe');
+  const compiled = lines.map(compileGitignoreRule);
+  for (const cand of candidates) {
+    // 从后往前找第一条命中的规则：取反按 git 语义**后规则胜**
+    // （`!tasks/runs/.gitkeep` 把 `tasks/runs/*` 忽略掉的它救回来）。
+    for (let i = compiled.length - 1; i >= 0; i--) {
+      const c = compiled[i];
+      if (c.test(cand)) return !c.negate;
+    }
+  }
+  return false;
+}
+
 /** 「这个根级文件会不会随仓库发出去」——即 git 眼里的可发布集。
  *
  *  不用 `isGitignored()` 判：那个函数只做精确/前缀匹配，不展开 glob，而 `.gitignore`
@@ -314,10 +413,12 @@ const isScannable = (name) => SCANNED_EXTS.includes(extname(name))
 function checkAbsolutePaths() {
   const targets = [];
   for (const d of PUBLISHED_DIRS) {
-    // 可发布区里的目录**不是每条都必须存在**：`rules/` 与 `spec-adr/` 是
-    // 从参考项目继承来的名字，本仓库从来没有过这两个目录（`ls` 实测）。它们是
-    // 「若存在就扫」的集合，不是「必须存在」的清单 —— 缺了不报违规，但也**不静默**：
-    // 记一条「本轮没扫它」，让读者知道覆盖面比名单窄。
+    // 可发布区里的目录**不是每条都必须存在**（「若存在就扫」的集合，不是
+    // 「必须存在」的清单）：缺了不报违规，但也**不静默** —— 记一条「本轮没扫它」，
+    // 让读者知道覆盖面比名单窄。
+    // （2026-12-12：名单里的 `rules` / `spec-adr` 已摘除 —— 本仓从来没有过这两个
+    // 目录，ADR 职能由 `docs/adr/` 承担；摘除后的本仓输出不再有这两处「未跑」。
+    // 理由全文见 check-config.mjs 的 publishedDirs 注释。）
     if (!optionalPath(join(ROOT, d), `absolutePaths:${d}`, `可发布目录 ${d}/ 不存在，未扫`)) continue;
     targets.push(...walk(join(ROOT, d)));
   }
@@ -417,9 +518,14 @@ function checkPrivatePaths() {
     //
     // `git check-ignore --no-index` 问的是 git 自己的结论，glob / 取反 / 目录规则
     // 全由它处理 —— 这正是「会不会被误提交」这个问题的唯一权威答案。
-    // 非 git 仓库时退回旧判据（解压出来的发布包没有 git，但那时也没有误提交风险）。
+    // 非 git 仓库（解压后的发布包没有 git，但那时也没有误提交风险）退回落判据：
+    // 不再是 `isGitignored()` 的字面匹配（DF-115 那次误报的来源），而是按
+    // gitignore(5) 的本仓用到的形状展开规则（`isGitignoredFallback`）——
+    // `tasks/runs/*` 对目录内的探针子路径命中，副本不再误报；但**真的没被
+    // 忽略**（规则被删、规则写错）照样红 —— 副本里种一条 gitignore 违规，
+    // 门必须还能报出来（负向证据见 gate-probe.test.mjs 的 DF-115 用例）。
     const ignored = gitIgnoresPrivateDir(p);
-    const ok = ignored === null ? isGitignored(p) : ignored;
+    const ok = ignored === null ? isGitignoredFallback(p) : ignored;
     if (!ok) {
       fail(p, `私有路径未在 .gitignore 中排除，可能被误提交`);
     }
@@ -1360,8 +1466,9 @@ const PROBE_ARGS = {
   collectSubagentTranscripts: '["/nonexistent-ow-probe"]',
   readHeadText: '["/nonexistent-ow-probe", 8]', nonceOwners: '[[]]',
   // pre-write-gate.mjs（2026-11-14 写前闸）。判定层是纯函数，参数一律取最小可构造输入：
-  // 空对象 / 空串 / 不存在的路径。带副作用的三个（writeMarker / appendLog /
-  // bumpDenials）的 env 与路径都指向临时区 —— 探针不会写进任何真实项目。
+  // 空对象 / 空串 / 不存在的路径。会 real 写盘的三个（writeMarker / appendLog /
+  // bumpDenials）都进 SANDBOX_ARGS（appendLog 的路径由 env 强制兜底，另两个由
+  // 参数本身落进沙箱）—— 探针不会写进任何真实项目。
   // 目的是让「导出了但调用即炸」在结构门暴露，而不是等到 hook 在真实会话里崩掉。
   //
   // 与 stop-verify-hook.mjs **重名**的六个导出（decide / runHook / parseHookInput /
@@ -1379,7 +1486,15 @@ const PROBE_ARGS = {
   readPathsOfToolUse: '["Read", { file_path: "/nonexistent-ow-probe" }]',
   readPathsInTranscriptText: '[""]',
   readMarker: '["/nonexistent-ow-probe"]',
-  writeMarker: '["/nonexistent-ow-probe/.claude/.ow-read-done", { sessionId: "probe" }]',
+  // writeMarker 的探针参数（2026-12-12 迁移实录）：它**有写副作用**
+  // （`mkdirSync(dirname, recursive)` + 写文件），而第一版喂的
+  // `/nonexistent-ow-probe/...` 是**字符串路径参数** —— env 强制机制（只覆盖对象
+  // 参数，见 checkImportable 里 `if (!("env" in arg)) continue;` 那段）拦不住它。
+  // 后果实测：门每次自跑都在**当前盘的盘根**重建 `nonexistent-ow-probe/.claude/`
+  // `.ow-read-done`（路径无盘符，Windows 按进程 cwd 的盘解析；CI 的 linux runner
+  // 上是根目录 `/nonexistent-ow-probe`）。所以它不进这张表：
+  // 移入 SANDBOX_ARGS（`_join(_sandbox, ...)` 同 bumpDenials / ensureGateSecret 的
+  // 形态），「写盘的探针只写沙箱」从此不靠参数自觉、靠表位保证。
   markerValidity: '[{ marker: { exists: false }, secret: null }, { session_id: "probe" }]',
   // 2026-11-14 改动二：auto 标记的 HMAC 签名。密钥路径指向不存在的目录 —— 那是
   // 「还没有密钥」的正常分支，正好把 readGateSecret 返回 null 那条路也验一遍。
@@ -1582,6 +1697,13 @@ const SANDBOX_ARGS = {
   // pre-write-gate.mjs 的签名密钥生成（2026-11-14）。它会 real 写盘，所以只能进
   // SANDBOX_ARGS —— 探针把它指到结构门自己的临时目录，不碰任何真实项目。
   ensureGateSecret: '[_join(_sandbox, "pwg-secret")]',
+  // writeMarker（2026-12-12 从 PROBE_ARGS 移入）：它同样 real 写盘
+  // （`mkdirSync(dirname, recursive)` + 写标记文件），而且第一版的路径是**字符串参数**
+  // —— env 强制机制只覆盖对象参数，拦不住它，于是门每次自跑都在**进程当前盘的
+  // 盘根**重建 `nonexistent-ow-probe`（CI 的 linux runner 上是根目录）。移进沙箱后
+  // 「写盘的探针只写沙箱」不再依赖参数写对。readMarker 保持给不存在的路径：
+  // 那是它的正常分支。
+  writeMarker: '[_join(_sandbox, "pwg", ".claude", ".ow-read-done"), { sessionId: "probe" }]',
 
   // hook-dedupe.mjs（2026-11-18，`DF-029` 的幂等层）。三条都会写盘，所以一律进
   // SANDBOX_ARGS 并且路径由 `_sandbox` 拼 —— 它们**本身就是「写一个文件」这件事**，
@@ -2200,7 +2322,7 @@ function checkUnregisteredExports() {
     // 实际调用（喂不存在的根 → null / 空 failures）；`scanClaimedNumbers` 在本门
     // `checkClaimedNumbers()` 里有真实调用点，探针是第二重保险。
     // `CLAIMS` 是冻结声明清单（数据，不是函数）。正确性由 gate-claimed.test.mjs
-    // 的 10 条用例守（含端到端把 README 数字改错必须红）。
+    // 的 14 条用例守（含端到端把 README 数字改错必须红；2026-12-12 扩绑后 10→14）。
     'CLAIMS', 'stopHookStats', 'findingsStats', 'countFiles', 'scanClaimedNumbers',
   ]);
   // measure-execution-phase.mjs 的纯函数：全部已进 PROBE_ARGS 实际调用，

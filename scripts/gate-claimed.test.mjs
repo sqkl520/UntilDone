@@ -22,7 +22,7 @@
 // 夹具变），夹具只提供「让它能算」的数据源。
 //
 // 断言一律**按声明 id** 定位，不做「零 failures」的全局断言：一份没造全
-// 全部 22 条声明的夹具里，别的声明落进 misses（提示，不是红）是它的正常分支。
+// 全部声明的夹具里，别的声明落进 misses（提示，不是红）是它的正常分支。
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -35,8 +35,11 @@ import { fileURLToPath } from 'node:url';
 import {
   CLAIMS, scanClaimedNumbers, findingsStats, stopHookStats, countFiles,
 } from './check-claimed-numbers.mjs';
+import { CHECK_NAMES } from './check-config.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
+/** gateChecks 量的真实值。经由被测模块的同一取数路径，不在测试里手数。 */
+const gateChecksCount = () => CHECK_NAMES.length;
 
 /** 最小夹具项目：README 一句 finding 声明 + 台账 2 条（1 fixed + 1 open 带状态行）。
  *  `tasks/runs/stop-hook/` 刻意**不建** —— stop-hook 声明走 unavailable 路径，
@@ -108,10 +111,11 @@ test('取数 · countFiles 目录不在盘上返回 null；后缀过滤只数文
   } finally { rmSync(d, { recursive: true, force: true }); }
 });
 
-test('取数 · CLAIMS 覆盖五个量，每条声明的形状完整（id / file / quantity / re / groups）', () => {
-  // 五个量各自至少一条声明 —— 数量变化时这条先红，逼人确认新量有取数路径。
+test('取数 · CLAIMS 覆盖八个量，每条声明的形状完整（id / file / quantity / re / groups）', () => {
+  // 八个量各自至少一条声明 —— 数量变化时这条先红，逼人确认新量有取数路径。
   const quantities = new Set(CLAIMS.map((c) => c.quantity));
-  assert.deepEqual([...quantities].sort(), ['findings', 'roles', 'scripts', 'stopHook', 'testFiles']);
+  assert.deepEqual([...quantities].sort(),
+    ['adrs', 'findings', 'gateChecks', 'roles', 'scripts', 'specs', 'stopHook', 'testFiles']);
   for (const c of CLAIMS) {
     assert.ok(c.id && c.file && c.quantity && c.re instanceof RegExp && Array.isArray(c.groups),
       `声明 "${c.id || '(无 id)'}" 形状不完整：${JSON.stringify(Object.keys(c))}`);
@@ -157,6 +161,133 @@ test('论据对账 · README 与实测一致 → findings 声明全部不在 fai
     assert.deepEqual(bad, [],
       `数字一致却报了 failures：${JSON.stringify(bad)}`);
   } finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+// ── (a2) 2026-12-12 扩绑的三个量的负向与 unavailable ──────────────────
+//
+// specs / adrs（目录计数）与 gateChecks（CHECK_NAMES.length）是 2026-12-12
+// 扩绑的三个量（README 规模行的「N 份规格 / N 份 ADR / N 条结构硬门」与
+// README-EN 的同表）。每条新声明都要与旧声明同标准：改错数字必须红，
+// 数据源不在必须 unavailable 而不是红。
+
+test('扩绑 · 目录计数量（specs/adrs）：README 写错 → 落进 failures；目录不在 → unavailable', () => {
+  const d = makeFixture();
+  try {
+    // 最小夹具没建 docs/spec/ 与 docs/adr/：取数返回 null → unavailable。
+    // 这就是「干净 clone 判不了」的同型分支，先断言它不误报为红。
+    let r = scanClaimedNumbers(d);
+    for (const id of ['specs-readme', 'specs-en', 'adrs-readme', 'adrs-en']) {
+      const hit = byId(r, id);
+      assert.ok(hit.unavailable, `"${id}" 目录不在盘上应落 unavailable：`
+        + `failures=${JSON.stringify(r.failures.filter((f) => f.id === id))}`);
+      assert.match(hit.unavailable.why, /不在盘上|判不了/, `"${id}" 的 why 必须写明原因`);
+      assert.ok(!hit.failure, `"${id}" 数据源缺失却被当红 —— 「判不了」不等于「没有」`);
+    }
+    // 建出目录后数据源就位：README 写 15、实际 3 → 红，且 actual 是实测值。
+    mkdirSync(join(d, 'docs', 'spec'), { recursive: true });
+    writeFileSync(join(d, 'docs', 'spec', 'a.md'), '');
+    writeFileSync(join(d, 'docs', 'spec', 'b.md'), '');
+    writeFileSync(join(d, 'docs', 'spec', 'c.md'), '');
+    mkdirSync(join(d, 'docs', 'adr'), { recursive: true });
+    writeFileSync(join(d, 'docs', 'adr', '0001-x.md'), '');
+    // README 现在要同时含两类声明的句子（中文版取 specs-readme / adrs-readme）。
+    writeFileSync(join(d, 'README.md'), readFileSync(join(d, 'README.md'), 'utf8')
+      + '\n> 31 条结构硬门 · 13 份角色定义 · 15 份规格 · 5 份 ADR。\n');
+    r = scanClaimedNumbers(d);
+    const specHit = byId(r, 'specs-readme');
+    assert.ok(specHit.failure, `specs-readme 数字错了却没红：${JSON.stringify(r.failures)}`);
+    assert.equal(specHit.failure.claimed, 15);
+    assert.equal(specHit.failure.actual, 3);
+    const adrHit = byId(r, 'adrs-readme');
+    assert.ok(adrHit.failure, `adrs-readme 数字错了却没红：${JSON.stringify(r.failures)}`);
+    assert.equal(adrHit.failure.claimed, 5);
+    assert.equal(adrHit.failure.actual, 1);
+  } finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test('扩绑 · 目录计数量只数 .md 且互不串目录（spec 目录里的 .txt 不算，adr 目录不影响 spec）', () => {
+  const d = makeFixture();
+  try {
+    mkdirSync(join(d, 'docs', 'spec'), { recursive: true });
+    writeFileSync(join(d, 'docs', 'spec', 'a.md'), '');
+    writeFileSync(join(d, 'docs', 'spec', 'note.txt'), '');      // 非 .md 不算
+    mkdirSync(join(d, 'docs', 'spec', 'sub'));                   // 目录不算
+    writeFileSync(join(d, 'docs', 'spec', 'sub', 'b.md'), '');   // 不递归
+    mkdirSync(join(d, 'docs', 'adr'), { recursive: true });
+    writeFileSync(join(d, 'docs', 'adr', '0001-x.md'), '');
+    assert.equal(countFiles(join(d, 'docs', 'spec'), { suffix: '.md' }), 1);
+    assert.equal(countFiles(join(d, 'docs', 'adr'), { suffix: '.md' }), 1);
+  } finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test('扩绑 · gateChecks：CHECK_NAMES 是常量取数，README 写错必红、写对必绿', () => {
+  const d = makeFixture();
+  try {
+    // gateChecks 不读盘：无论夹具里有没有那个目录它都判得了。
+    // 夹具 README 先没有这句话 → miss（判据失去输入的提示分支）。
+    let r = scanClaimedNumbers(d);
+    assert.ok(byId(r, 'gate-readme').miss, 'gate-readme 在没有该句子的 README 上应落 misses');
+    // 写上正确的句子（数量用真实 CHECK_NAMES.length）→ 不进 failures。
+    const n = gateChecksCount();
+    writeFileSync(join(d, 'README.md'), readFileSync(join(d, 'README.md'), 'utf8')
+      + `\n> ${n} 条结构硬门 · 13 份角色定义 · 15 份规格 · 5 份 ADR。\n`);
+    r = scanClaimedNumbers(d);
+    assert.ok(!byId(r, 'gate-readme').failure,
+      `写对了还红：${JSON.stringify(r.failures.filter((f) => f.id === 'gate-readme'))}`);
+    assert.ok(!byId(r, 'gate-readme').miss, '写对了不该再落 misses');
+    // 改错一位 → 红，claimed/actual 都锚在真实值上。
+    const wrong = n === 0 ? 1 : n - 1;
+    writeFileSync(join(d, 'README.md'), readFileSync(join(d, 'README.md'), 'utf8')
+      .replace(`${n} 条结构硬门`, `${wrong} 条结构硬门`));
+    r = scanClaimedNumbers(d);
+    const hit = byId(r, 'gate-readme');
+    assert.ok(hit.failure, `gateChecks 改成 ${wrong} 后必须红：${JSON.stringify(r.failures)}`);
+    assert.equal(hit.failure.claimed, wrong);
+    assert.equal(hit.failure.actual, n);
+  } finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test('扩绑 · 端到端（真门子进程）：README-EN 的 "N spec documents" 改错 → 硬门红并点名 specs-en', () => {
+  // 与旧端到端用例同型，但锚在新绑的量与英文文件上：verifyClaimedNumbers 的
+  // 「N 项检查」判据只扫中文清单，README-EN 的规格份数只有本机制在核。
+  const REPO = join(HERE, '..');
+  const dir = mkdtempSync(join(tmpdir(), 'ow-claimed-e2e2-'));
+  try {
+    cpSync(REPO, dir, {
+      recursive: true,
+      filter: (src) => {
+        const r = src.slice(REPO.length).replace(/\\/g, '/');
+        if (!r) return true;
+        if (r === '/.git' || /^\/\.git\//.test(r)) return false;
+        if (r.startsWith('/dist') || r.startsWith('/node_modules')) return false;
+        if (r.startsWith('/tasks/runs')) return false;
+        if (r.startsWith('/.scratch')) return false;
+        const seg = r.split('/')[1] || '';
+        if (r.split('/').length > 2 && seg.startsWith('.')
+          && seg !== '.github' && seg !== '.claude' && seg !== '.untildone') return false;
+        if (/\/\.(mkbefore|tmp)/.test(r) || /\.tmp\./.test(r)) return false;
+        return true;
+      },
+    });
+    const en = join(dir, 'README-EN.md');
+    const text = readFileSync(en, 'utf8');
+    const m = text.match(/(\d+) spec documents/);
+    if (!m) {
+      assert.fail('本仓 README-EN 里找不到「N spec documents」声明 —— CLAIMS 与 README-EN 脱节了，先对齐声明');
+    }
+    const n = Number(m[1]);
+    const wrong = n === 0 ? 1 : n - 1;
+    writeFileSync(en, text.replace(m[0], `${wrong} spec documents`));
+    const r = spawnSync(process.execPath, [join(dir, 'scripts', 'check-structure.mjs')], {
+      cwd: dir, encoding: 'utf8', timeout: 180000,
+    });
+    const out = `${r.stdout || ''}${r.stderr || ''}`;
+    assert.notEqual(r.status, 0,
+      `spec documents 改成 ${wrong} 后门应当红，实际 exit ${r.status}\n${out.slice(-2000)}`);
+    assert.match(out, new RegExp(`声称 specs = ${wrong}`),
+      `违规里没有「声称 specs = ${wrong}」—— 门汇总丢了被改的那条：\n${out}`);
+    assert.match(out, /specs-en/, '违规里没有点名声明 id');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 // ── (c) 数据源缺失 → unavailable，不计通过 ────────────────────────────
