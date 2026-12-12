@@ -5129,7 +5129,7 @@ node --test scripts/   → tests 2080 / pass 2073 / fail 5  （两次）
 - **状态**：open（维持；2026-12-08 四状态实测确认机制缺口原样存在，
   静默面精确为「checks.json 缺失或 productRepo 键缺失」两种）。
 
-### DF-123 [open] 全量测试并发跑时，变异测试的瞬态 `.neg-*.mjs` 会让 dispatch-coverage 的对照组偶发红
+### DF-123 [fixed] 全量测试并发跑时，变异测试的瞬态 `.neg-*.mjs` 会让 dispatch-coverage 的对照组偶发红
 
 - **发现于**：2026-12-11 修 CI run 48552761250（五个读盘导出探针 ENOENT）后的全量回归
 - **位置**：写侧 `scripts/compose-agent-prompt.test.mjs`（3 处）与
@@ -5148,9 +5148,33 @@ node --test scripts/   → tests 2080 / pass 2073 / fail 5  （两次）
   ERR_MODULE_NOT_FOUND、测的就不再是回退），所以「换个地方写」不成立。
 - **影响**：全量回归约 3 分钟窗口内可复现的偶发红（单次实测两连跑 1 红 1 绿）。
   它会训练人忽略红——与本仓 DF-051 记的「夹具失败长得像被测代码失败」同型。
-- **建议归属**：两个方向任选：写侧给 `syncClaimedNumbers` 的三个
-  生产脚本声明替换全加 `g` 标志（最小修）；或复制 filter 排除 `/.neg-/`
-  开头的瞬态名（复制侧修）。动哪边都要补负向证据（把修法撤回 → 注入瞬态
-  文件 → 对照组必须红）。
-- **状态**：open（2026-12-11 登记；本轮修复任务范围内不动它，
-  机制实录见 docs/CHANGELOG.md 2026-12-11 条目「没做/没验证的」节）。
+- **修法（2026-12-12，两条防御纵深都做了）**：
+  ① **g 标志补齐**：`syncClaimedNumbers` 的 REPLACEMENTS 里 `scripts-readme`
+  补上 `g`。其余 9 个形状 2026-12-11 逐个实测出现次数：六个 test-files 形状与
+  两个 roles 形状各命中 1 处，`scripts-en` 命中 2 处但已带 `g` —— 缺 `g` 的只有
+  这一处。
+  ② **瞬态改名进不了复制窗口**：4 个瞬态变异副本从 `.neg-*.mjs` 改名为
+  `.tmp-neg-*.mjs`。六份整仓复制型测试（dispatch-coverage / dispatch-quartet /
+  gate-claimed / gate-ledger / gate-probe / hub-verifier）的复制 filter 都带
+  `/\/\.(mkbefore|tmp)/`（匹配任意深度的 `/.tmp` 段，逐文件核对），改名后瞬态
+  即使正被复制也不会进副本；仍落 `scripts/` 下，相对 import 形态不变、测的
+  还是回退。残留兜底：`.gitignore` 的 `.tmp-*` 本来就忽略这个形状。
+  实测修正台账原口径：`scripts-en` 之外还有一个 `g` 缺口的说法不成立 ——
+  原台账「三个生产脚本声明替换全加 `g`」里只有一个真的缺。
+  ③ **countFiles 跳过点开头文件（2026-12-12 集成期补，锐评点名的口径收口）**：
+  ①② 关的都是「复制窗口」，没关「瞬态残留 → 真实仓门红」——测试被杀时
+  `finally` 不执行，`.tmp-neg-*.mjs` 残留在真实仓 `scripts/` 会让
+  scanClaimedNumbers 出 4 条红且不点名原因（`.gitignore` 只兜 git 不兜门）。
+  `countFiles()` 现在跳过点开头文件：点文件不是任何论据口径的组成部分，
+  残留只降计数而不翻红。
+- **负向证据（2026-12-12 实测）**：
+  · 确定性重放（不必赌并发窗口）：HEAD 副本 + 把 `g` 撤回 + 在源仓
+  `scripts/` 落一个 `.neg-inject-999.mjs` 再跑 dispatch-coverage → 对照组红，
+  报 `[README.md] 第 478 行声称 scripts = 63，实际 64`（与原发现逐字同形）；
+  同样撤回 `g` 但瞬态用 `.tmp-neg-inject-999.mjs` → 3/3 绿（②单腿足以）；
+  `g` 在但瞬态用旧名注入 → scanClaimedNumbers 的替换两处全同步、门 exit 0
+  （①单腿足以）。
+  · 并发交叉两轮：写侧两文件与 dispatch-coverage 同时跑（快照副本上，
+  排除同窗口其他路对 check-structure.mjs 的在改状态），两轮均写侧 73/73、
+  dispatch-coverage 3/3，0 假红。
+- **状态**：fixed（2026-12-12 收口；写侧改名 + 受影响侧 g 标志 + countFiles 跳点文件，三层互相独立）。

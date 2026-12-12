@@ -663,7 +663,14 @@ test('CLI：L1 的失败原因必须出现在人读输出里（不能只在 --js
     assert.equal(src.split(find).length - 1, 1, '源码片段应当唯一');
     const mutated = src.replace(find,
       "const templateDir = join(ASSET_ROOT, 'no-such-templates-dir'); // 回退：模板根指错");
-    const target = join(ROOT, 'scripts', `.neg-compose-l1-${process.pid}.mjs`);
+    // 副本必须落在 scripts/ 下：本文件 import './project-commands.mjs' 用的是相对路径，
+    // 放到临时目录会 ERR_MODULE_NOT_FOUND —— 那测的就不是回退了。
+    // 名字必须带 `.tmp`：全量并发跑里，整仓复制型测试（dispatch-coverage 等 6 份）
+    // 的复制 filter 统一排除 `/.tmp` 段 —— 带了它，瞬态副本就进不了别人的复制
+    // 窗口，`countFiles` 不会再把它数成第 64 个生产脚本（DF-123）。`.gitignore`
+    // 的 `.tmp-*` 兜住 git 侧；`countFiles` 另跳过点开头文件（DF-123 第二层收口），
+    // 测试被杀留下的残留也不会让门的论据对账红。
+    const target = join(ROOT, 'scripts', `.tmp-neg-compose-l1-${process.pid}.mjs`);
     writeFileSync(target, mutated, 'utf8');
     try {
       const graph = makeGraph(dir);
@@ -874,7 +881,8 @@ test('负向：把 CLI 的 context 改回硬编码 {}，拒绝用例必须失效
     const mutated = src.replace(find, 'stopCondition, nonce, injected, context: {}, // 回退');
     // 副本必须落在 scripts/ 下：本文件 import './project-commands.mjs' 用的是相对路径，
     // 放到临时目录会 ERR_MODULE_NOT_FOUND —— 那测的就不是回退了。
-    const target = join(ROOT, 'scripts', `.neg-compose-${process.pid}.mjs`);
+    // 落点与命名的理由见上（`.tmp` 进不了整仓复制的窗口，DF-123）。
+    const target = join(ROOT, 'scripts', `.tmp-neg-compose-${process.pid}.mjs`);
     writeFileSync(target, mutated, 'utf8');
     try {
       const graph = makeGraph(dir);
@@ -943,7 +951,7 @@ test('负向：把 CLI 传 priorFailure 的那一行删掉，上面那条拒绝�
     const find = "      priorFailure: args['prior-failure'] ? String(args['prior-failure']) : null,\n    };";
     assert.equal(src.split(find).length - 1, 1, '源码片段应当唯一');
     const mutated = src.replace(find, '    };');
-    const target = join(ROOT, 'scripts', `.neg-prior-${process.pid}.mjs`);
+    const target = join(ROOT, 'scripts', `.tmp-neg-prior-${process.pid}.mjs`);
     writeFileSync(target, mutated, 'utf8');
     try {
       const graph = makeGraph(dir);

@@ -200,7 +200,13 @@ function syncClaimedNumbers(dir) {
       'test-files-en-size': (t, actual) => t.replace(/\+ (\d+) test files/, `+ ${actual} test files`),
       'test-files-en-progress': (t, actual) => t.replace(/· (\d+) test files ·/, `· ${actual} test files ·`),
       'test-files-en-run': (t, actual) => t.replace(/full regression: (\d+) files/, `full regression: ${actual} files`),
-      'scripts-readme': (t, actual) => t.replace(/(\d+) 个生产脚本/, `${actual} 个生产脚本`),
+      // `g` 必须有：这个形状在 README 里出现两次（规模表 L180 与正文 L478），
+      // 无 `g` 时只改第一处 —— 并发全量跑里副本若撞上一个瞬态 `.mjs`（scripts=64），
+      // 第二处停在旧数，对照组红在「第 478 行声称 scripts = 63，实际 64」
+      // （DF-123）。其余形状 2026-12-12 逐个实测：六个 test-files 形状与两个
+      // roles 形状各只命中 1 处，`scripts-en` 命中 2 处且已带 `g` —— 本表只有
+      // 这一处缺 `g`。
+      'scripts-readme': (t, actual) => t.replace(/(\d+) 个生产脚本/g, `${actual} 个生产脚本`),
       'scripts-en': (t, actual) => t.replace(/(\d+) production scripts/g, `${actual} production scripts`),
       'roles-readme': (t, actual) => t.replace(/(\d+) 份角色定义/, `${actual} 份角色定义`),
       'roles-en': (t, actual) => t.replace(/(\d+) role definitions/g, `${actual} role definitions`),
@@ -340,8 +346,9 @@ test('元检查 · 对照组：未改动的仓库全绿，条数与表一致，�
     assert.equal(declared, tableRows,
       `输出说执行了 ${declared} 条，而 CHECKS 表里有 ${tableRows} 行`);
 
-    // 本仓现状必然有「未跑」项（`rules/`、`spec-adr/`、`local/`、`CLAUDE.local.md`
-    // 四个都不在盘上）。**「没跑」必须与「通过」在输出上不同形** ——
+    // 本仓现状必然有「未跑」项（`local/`、`CLAUDE.local.md` 两个私有路径不在盘上；
+    // `rules/`、`spec-adr/` 已在 2026-12-12 从名单摘除，见 check-config.mjs 的
+    // publishedDirs 注释）。**「没跑」必须与「通过」在输出上不同形** ——
     // 这是 DF-047 的核心要求：旧版只有 `✓` 和 `✗` 两种结尾，「因文件不存在而提前
     // return」落进 `✓`，读者无从分辨。
     if (/— \d+ 处未跑/.test(out)) {

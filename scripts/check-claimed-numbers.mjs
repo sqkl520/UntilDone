@@ -35,14 +35,26 @@
  *
  * ## 没覆盖什么（如实记）
  *
- * 只覆盖 5 个高频量：stop-hook 台账、finding 计数、测试文件数、生产脚本数、
- * 角色定义数。README 里其它数字（「15 份规格」「5 份 ADR」「N 条回归测试」）
- * 不在本表里 —— 回归测试数已有 `checkTestCount` 专项对账；规格/ADR 计数
- * 尚未绑定，留待后续按同一机制追加（先定口径，再加行，DF-067 的教训）。
+ * 覆盖 8 个量：stop-hook 台账、finding 计数、测试文件数、生产脚本数、角色定义数、
+ * 规格份数（docs/spec/）、ADR 份数（docs/adr/）、结构硬门检查条数（CHECK_NAMES）。
+ * README 里其它数字**有意不绑**：
+ *
+ *   · 「N 条回归测试」—— 已有 `checkTestCount` 专项对账（它数的是真实注册，
+ *     比本机制能拿到的口径更硬）；
+ *   · 「174 份 .md / 174 .md files」（check-links 命令样例的注释）—— 它是
+ *     命令**当场会重新打印**的输出，且在非 git 副本里 `markdownFiles` 的目录
+ *     回落只覆盖已知目录（157 ≠ 174）：绑它会让所有 git archive 副本形态的
+ *     验证工作流吃一条恒红的假阳性（与 DF-115 记的回落缺陷同类）。
+ *     `checkDocCommands` 已核这条命令的脚本与参数真实存在。
+ *   · 「1 个调度 skill」—— `skillPath` 已被硬门直接核存在与形状，数量再绑
+ *     一层是重复建设；
+ *   · 日期、耗时、doctor 样例输出里的语料数字（「81 个项目」「509 份 .jsonl」）
+ *     —— 随本机状态漂，不是产品常量。
  */
 
 import { readFileSync, readdirSync, existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { CHECK_NAMES } from './check-config.mjs';
 
 /** 台账标题里的合法状态。与 `check-structure.mjs` 的 `checkLedger()` 同一枚举。 */
 const FINDING_ENUM = ['open', 'triaged', 'scheduled', 'fixed', 'wontfix', 'partially fixed'];
@@ -129,11 +141,19 @@ export function findingsStats(root) {
 /**
  * 目录里满足后缀条件的文件数。目录不存在 → `null`（判不了）。
  * 只数**文件**，不递归 —— 这几处论据数字都是单层目录的计数。
+ *
+ * 点开头的文件一律不数（DF-123 的第二层收口，2026-12-12）：测试并发跑会把
+ * 瞬态变异副本（`.tmp-neg-*.mjs`）落进 `scripts/`，测试进程被杀时 `finally`
+ * 不执行，残留必现；`.gitignore` 只兜 git 不兜门 —— 残留会让 `scripts` /
+ * `testFiles` 等计数当场 +1，四条声明红且**不点名原因**。点文件不是任何
+ * 论据口径的组成部分（生产脚本、测试文件、角色定义、规格、ADR 全是正常名），
+ * 跳过它让瞬态残留只降计数而不翻红。
  */
 export function countFiles(dir, { suffix, excludeSuffix = null } = {}) {
   if (!dir || !existsSync(dir)) return null;
   let n = 0;
   for (const f of readdirSync(dir)) {
+    if (f.startsWith('.')) continue;
     if (suffix && !f.endsWith(suffix)) continue;
     if (excludeSuffix && f.endsWith(excludeSuffix)) continue;
     try { if (!statSync(join(dir, f)).isFile()) continue; } catch { continue; }
@@ -163,6 +183,27 @@ const QUANTITIES = {
   roles: {
     compute: (root) => countFiles(join(root, '.claude', 'agents'), { suffix: '.md' }),
     missing: '.claude/agents/ 不在盘上 —— 判不了',
+  },
+  // docs/spec/ 的 .md 计数。README「15 份规格」的口径：`docs/spec/` 整个目录就是
+  // 「现行规格」这一个类（docs/README.md「四类文档」表把它单列），目录里不会有
+  // 别的东西，所以「目录里的 .md 数」=「规格份数」。目录不在 → null（判不了）。
+  specs: {
+    compute: (root) => countFiles(join(root, 'docs', 'spec'), { suffix: '.md' }),
+    missing: 'docs/spec/ 不在盘上 —— 判不了',
+  },
+  // docs/adr/ 的 .md 计数，口径同上（docs/README.md「四类文档」表单列的一类）。
+  adrs: {
+    compute: (root) => countFiles(join(root, 'docs', 'adr'), { suffix: '.md' }),
+    missing: 'docs/adr/ 不在盘上 —— 判不了',
+  },
+  // 结构硬门的检查条数。来源是 `check-config.mjs` 的 `CHECK_NAMES`（配置的对外契约，
+  // `disabledChecks` 的合法取值都在里面），**不是数源码里的检查函数** —— 手数会漂。
+  // README-EN 的两处「31 checks」与 README「31 条结构硬门」此前没有任何机制核
+  // （`checkDocConstants` 的「N 项检查」判据只扫中文文件清单，且「条结构硬门」
+  // 这个措辞不在它的正则里）。不读盘，任何环境下都判得了。
+  gateChecks: {
+    compute: () => CHECK_NAMES.length,
+    missing: 'check-config.mjs 不在盘上，CHECK_NAMES 读不出来 —— 判不了',
   },
 };
 
@@ -346,6 +387,92 @@ export const CLAIMS = Object.freeze([
     quantity: 'roles',
     re: /(\d+) role definitions/g,
     groups: ['roles'],
+  },
+  // 「角色」一行的另一处声明（README 技术栈表 L182 / README-EN 同表）。
+  // 措辞不同（「份 markdown 定义」），数量是同一个取数路径，漏了它这条句子
+  // 就还在裸奔。
+  {
+    id: 'roles-readme-table',
+    file: 'README.md',
+    quantity: 'roles',
+    re: /(\d+) 份 markdown 定义/g,
+    groups: ['roles'],
+  },
+  {
+    id: 'roles-en-table',
+    file: 'README-EN.md',
+    quantity: 'roles',
+    re: /(\d+) markdown role definitions/g,
+    groups: ['roles'],
+  },
+
+  // ── 规格份数（docs/spec/）───────────────────────────────────────────
+  {
+    id: 'specs-readme',
+    file: 'README.md',
+    quantity: 'specs',
+    re: /(\d+) 份规格/g,
+    groups: ['specs'],
+  },
+  {
+    id: 'specs-en',
+    file: 'README-EN.md',
+    quantity: 'specs',
+    re: /(\d+) spec documents/g,
+    groups: ['specs'],
+  },
+
+  // ── ADR 份数（docs/adr/）────────────────────────────────────────────
+  {
+    id: 'adrs-readme',
+    file: 'README.md',
+    quantity: 'adrs',
+    re: /(\d+) 份 ADR/g,
+    groups: ['adrs'],
+  },
+  {
+    id: 'adrs-en',
+    file: 'README-EN.md',
+    quantity: 'adrs',
+    re: /(\d+) ADRs/g,
+    groups: ['adrs'],
+  },
+
+  // ── 结构硬门检查条数（CHECK_NAMES.length）───────────────────────────
+  // README L68/L525 的「N 项检查」已有 `checkDocConstants` 的「N 项检查」判据
+  // 对账；这里绑的是它没扫到的两处形状：README 规模行的「N 条结构硬门」与
+  // README-EN 的「N structural gate checks」（LIVE 清单不含 README-EN）。
+  {
+    id: 'gate-readme',
+    file: 'README.md',
+    quantity: 'gateChecks',
+    re: /(\d+) 条结构硬门/g,
+    groups: ['gateChecks'],
+  },
+  {
+    id: 'gate-en',
+    file: 'README-EN.md',
+    quantity: 'gateChecks',
+    re: /(\d+) structural gate checks/g,
+    groups: ['gateChecks'],
+  },
+  // README-EN 剩下的两处「N checks」裸数（锐评点名：同一数字中文绑、英文不绑）。
+  // 两处形状各实测唯一（2026-12-12）：L71「31 checks (…」是能力清单行，
+  // L407「structural gate: 31 checks,」是命令样例注释 —— 用完整形状锚定，
+  // 不用裸 `\d+ checks`（那会撞进正文任何「N checks」的普通英语）。
+  {
+    id: 'gate-en-list',
+    file: 'README-EN.md',
+    quantity: 'gateChecks',
+    re: /(\d+) checks \(test-count reconciliation/g,
+    groups: ['gateChecks'],
+  },
+  {
+    id: 'gate-en-cmd',
+    file: 'README-EN.md',
+    quantity: 'gateChecks',
+    re: /structural gate: (\d+) checks, green only/g,
+    groups: ['gateChecks'],
   },
 ]);
 

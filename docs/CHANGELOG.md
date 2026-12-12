@@ -23,14 +23,164 @@
 
 ## [Unreleased]
 
+### 2026-12-12 扫尾加固批：DF-123 flake 收口、writeMarker 探针沙箱化、DF-115 回落判据、rules/spec-adr 摘除、论据数字扩绑、editorconfig 脱敏，测试数 2179 → 2187
+
+本条集成六项任务（T1–T6），修法与负向证据分述如下。
+
+#### DF-123：瞬态变异副本撞整仓复制窗口（flake 本体收口，两层防御纵深）
+
+全量并发跑时，`compose-agent-prompt.test.mjs` ×3 与 `forbidden-override.test.mjs` ×1
+往本仓 `scripts/` 写瞬态变异副本（`.neg-*.mjs`，必须落此处供相对 import），整仓
+复制型测试（dispatch-coverage / dispatch-quartet / gate-claimed / gate-ledger /
+gate-probe / hub-verifier 六份）的复制窗口撞上瞬态的瞬间，副本里就多出第 64 个
+生产脚本；而 `syncClaimedNumbers` 的 `scripts-readme` 替换缺 `g` 标志只改 README
+规模表那一处、正文那一处停在旧数 → 对照组假红
+「第 478 行声称 scripts = 63，实际 64」。
+
+修法（两层互相独立）：
+
+- **g 标志补齐**：`dispatch-coverage.test.mjs` 的 REPLACEMENTS 里 `scripts-readme`
+  补上 `g`（README 两处命中）。其余 9 个形状 2026-12-12 逐个实测出现次数：
+  六个 test-files 形状与两个 roles 形状各命中 1 处，`scripts-en` 命中 2 处且已带
+  `g` —— 缺 `g` 的只有这一处（修正台账原「三个生产脚本声明替换全加 `g`」口径，
+  实际只有一个真缺）。
+- **瞬态改名**：4 个瞬态变异副本改名 `.tmp-neg-*.mjs`。六份复制型测试的复制
+  filter 都带 `/\.(mkbefore|tmp)/`（匹配任意深度的 `/.tmp` 段，逐文件核对），
+  改名后瞬态即使正被复制也不会进副本；仍落 `scripts/` 下，相对 import 形态不变。
+- **第三层（集成期补，锐评点名的 countFiles 口径收口）**：
+  `check-claimed-numbers.mjs` 的 `countFiles()` 跳过点开头文件 —— 测试进程被杀
+  时 `finally` 不执行，残留必现；`.gitignore` 只兜 git 不兜门。跳过点文件后，
+  瞬态残留（`.tmp-neg-*.mjs` 以点开头）只降计数而不翻红，且与全部论据口径一致
+  （生产脚本、测试文件、角色定义、规格、ADR 都不是点开头名字）。
+
+负向证据（实测，确定性重放，不赌并发窗口）：
+撤回 `g` + 注入旧名瞬态 `.neg-inject-999.mjs` → 对照组红
+「[README.md] 第 478 行声称 scripts = 63，实际 64」，与原发现逐字同形；
+仅恢复 `g` → 3/3 绿（①单腿足够）；仅改名 `.tmp-neg-` → 3/3 绿（②单腿足够）。
+并发交叉三轮（写侧两文件与 dispatch-coverage 同时跑）：写侧 73/73、
+dispatch-coverage 3/3，0 假红、0 瞬态残留。
+
+#### writeMarker 探针写出沙箱（环境修复，无门禁语义变化）
+
+`PROBE_ARGS.writeMarker` 喂 `/nonexistent-ow-probe/.claude/.ow-read-done`：路径是
+**字符串实参**，`checkImportable` 的 env 强制机制只覆盖对象参数上的 `env` 键，
+拦不住它；`writeMarker` 内部 `mkdirSync(dirname, recursive)` 于是一次跑门就在
+进程当前盘的盘根重建该目录（本机与 CI 各一个，CI linux 是 runner 根目录的
+`/nonexistent-ow-probe`），目录里只有门自养的 `session_id:"probe"` 标记 ——
+2026-12-11 条目里「并非纯历史残留」的推断到此闭环：它是**门自养的**，不是残留。
+
+修法（`scripts/check-structure.mjs`）：探针条目移入 `SANDBOX_ARGS`
+（`[_join(_sandbox, "pwg", ".claude", ".ow-read-done"), { sessionId: "probe" }]`，
+同 bumpDenials / ensureGateSecret 形态），「写盘的探针只写沙箱」从参数自觉改为
+表位保证；`readMarker` 维持不存在路径（正常分支）。两处注释按事实改准。
+
+负向证据：`gate-probe.test.mjs` 新用例把 writeMarker 移回字符串路径形态
+（相对 canary）→ 门照常跑完而 canary 落在沙箱外（旧缺陷以可见形态回归）；
+现行为下同一副本无 canary。正向：修复后连跑两次门，盘根目录不重建
+（`stat` 前后 mtime 不变），旧门对照运行会重建（反向证明）。
+
+#### DF-115 后半：非 git 副本的私有路径回落判据展开 glob
+
+git 正常路径逐字节不变（`gitIgnoresPrivateDir` 仍是权威）。非 git 环境
+（git archive 解包副本）问 git 得 status 128 → 旧回落 `isGitignored()` 只做
+字面/前缀匹配，`tasks/runs/*` 对 `tasks/runs` 判 false → 副本跑门必报一条假红
+「[tasks/runs] 私有路径未在 .gitignore 中排除」（修前实测：副本 exit 1）。
+所有用副本验证的工作流此前都在绕行。
+
+修法：新增 `isGitignoredFallback()`——把 `.gitignore` 规则编译成匹配（字面 /
+尾 `/` 目录规则 / 段内 `*` / 双星 / 前导 `!` 取反后规则胜 / 前导 `/` 锚定），
+候选含全部祖先前缀（git 语义：规则命中父目录则深层全忽略）与子路径探针
+`<p>/.probe`（与 git 回路问同一个问题：「里面的东西会不会被提交」）。
+`?` 与 `[...]` 不展开（`?` 转义成字面问号——不转义它会是正则量词，
+`local?x` 对 `localx` 假绿，红队实测复现过），判 false = 保守方向，
+边界在注释里如实声明（2026-12-12 红队复核后修正：段中双星实测**支持**，
+与 git 语义一致；旧注释称它不支持，失真）。
+
+负向证据：git archive 副本（非 git，含 tasks/runs/.gitkeep）跑门 exit 0、
+无 `[tasks/runs]` 误报（HEAD 版门在同一副本上会红）；删掉
+`tasks/runs/*` 与 `!tasks/runs/.gitkeep` 两条规则、种真实台账文件
+`tasks/runs/x/ledgers/a.json` → 门红 `[tasks/runs] 私有路径未在 .gitignore 中
+排除` + `[.gitignore] 未排除 tasks/runs/`（不许修成全放行的要求成立）。
+四条正负证据进 `gate-probe.test.mjs` 新用例 (f)。
+
+#### 可发布区摘除 rules/ 与 spec-adr/（决断：摘除，不建目录）
+
+两目录从参考项目继承、本仓从未存在（git 历史 `--diff-filter=A` 空）、
+ADR 职能由 `docs/adr/`（现行 5 份）承担，`rules/` 无任何文档定义内容 ——
+建不出「与现行事实一致」的真内容，空壳是消红伪装。
+`.untildone/checks.json` 与 `check-config.mjs` DEFAULTS 的 `publishedDirs`
+同步摘除（理由全文在 check-config.mjs 注释；本仓自检逐字对账测试保持绿），
+`gitignoreFatal` 里的 `rules` 绊线不动（另一张表）。
+代价如实记：沿用旧默认值的外部项目不再扫这两个目录（要扫回写在 checks.json
+即可）；checks.json 被 git 跟踪（`git ls-files` 实测），变更随提交入库。
+
+证据：真实仓跑门输出从「4 处未跑」变「2 处未跑」（仅剩 local /
+CLAUDE.local.md 两个合法私有路径），`✓ 已执行的 31 条检查全部通过` 措辞不变；
+负向：副本种 `rules/` + 忽略规则 → exit 1 红「排除了产品本体目录 rules」。
+
+#### 论据数字扩绑：specs / adrs / gateChecks 三个量，CLAIMS 22 → 32 条
+
+README 的「15 份规格」「5 份 ADR」「31 条结构硬门」与 README-EN 的
+「15 spec documents」「5 ADRs」「31 structural gate checks」此前没有任何机制核
+（`checkDocConstants` 的「N 项检查」判据只扫中文文件清单，且不含这几个措辞）。
+`check-claimed-numbers.mjs` 扩三个量：`specs`（docs/spec/ 的 .md 计数）、
+`adrs`（docs/adr/ 同口径）、`gateChecks`（`CHECK_NAMES.length`，不读盘，
+任何环境都判得了）。每条声明先实测再绑定：specs=15 / adrs=5 / gateChecks=31
+（README 与 README-EN 现值全部与实测一致，无需改文档数字）。
+
+负向证据：README「15 份规格」→14 → failure 点名 specs-readme（claimed 14 /
+actual 15）；README-EN「31 structural gate checks」→30 → 点名 gate-en；
+恢复后 failures=0。`gate-claimed.test.mjs` 10 → 14 条用例
+（含 unavailable 分支：目录不在盘上判不了而不是红）。
+
+集成期补绑（锐评点名「同一数字中文绑、英文不绑」）：README-EN 剩余两处
+「31 checks」裸数（L71 能力清单行、L407 命令样例注释）补两条声明
+（完整形状锚定，不用裸 `\d+ checks` 防误撞普通英语），CLAIMS 最终 32 条。
+两条 mutation 实测各自红且点名。
+
+**有意不绑的数字**（理由写在 check-claimed-numbers.mjs 头注释）：
+「174 份 .md」——非 git 副本里目录回落只覆盖已知目录，绑它会让所有
+archive 副本形态的验证工作流恒红（与 DF-115 同源）；「1 个调度 skill」——
+skillPath 已被硬门直接核存在与形状；日期、耗时、语料数字——随本机状态漂，
+不是产品常量。
+
+#### .editorconfig 脱敏：仓库名与失效引用摘除
+
+正文点名的其他仓库名（thunderbackup-repo / rea / new-happy-api /
+BackupStudio / sessionvault）换占位描述，失效的 PROJECT-RULES § 引用删除，
+全部有效约定保留、INI 语法不变。六个名字与 `§` 词界 grep 实测 0 命中；
+INI 非注释行与 HEAD 逐字一致。
+遗留（如实记）：「多个仓库的 .gitattributes 实测都声明了 *.psm1」一句保留 ——
+数据源（那几个本机仓库）已随 2026-12-05 重装消失，不可复验，句子改写成
+不点名形态但没有降级为「假设」；严格说这句现在只是转述，不是本仓可复算的实测。
+
+#### 测试注册数与文档同步
+
+新增测试：gate-probe ×4（writeMarker 两态 + DF-115 两态）、gate-claimed ×4
+（扩绑的负向与 unavailable）、DF-123 侧 0 条（修的是既有文件）。
+注册数 2179 → **2187**，13 处文档声明（README ×5 / README-EN ×5 / CLAUDE.md /
+docs/GUIDE.md / validate.yml 注释）一次同步；台账 DF-123 翻转 [fixed]，
+findings 分布 92/14 → 93/13，两份 README 同步。
+
+**没做 / 没验证的（如实记）**：
+
+- 全量 `node --test scripts/`（2187 条）在真实仓跑过（见下），但并发隔离的
+  交叉验证是在快照副本上做的；Node 20 CI 版本未实测（本机 Node 26.14.0）。
+- 盘根的 `nonexistent-ow-probe`（进程当前盘各一个）：删除动作见集成时实录；
+  HEAD 上的旧门每次跑仍会重建，删除须在合入本修复之后。
+- `checkAbsolutePaths` 非 git 回落里 `gitPublishableRootFiles`→`isGitignored`
+  的字面匹配未动（其失效方向是多扫不是漏扫，与私有路径误报方向相反）。
+- `dispatch-coverage.test.mjs` 元检查注释已顺手同步 rules/spec-adr 摘除后的现状。
+
 ### 2026-12-11 CI 修（run 48552761250）：五个读盘导出的探针 ENOENT，测试数 2175 → 2179
 
 结构门在 CI（linux）上红：`checkImportable` 的导出探针给一批读盘函数喂
 `/nonexistent-ow-probe`，其中 5 个导出**裸 statSync/open，读不到就抛**，探针把异常
 记为失败，门 exit 1（`import 或调用导出函数时失败：ENOENT`）。本机同一批探针却是
-绿的——本机磁盘上恰好有一个与探针路径同名的目录（它并非纯历史残留：
+绿的——本机磁盘上恰好有一个与探针路径同名的目录（它是**门自养的**，不是历史残留：
 writeMarker 探针的字符串路径参数不走 env 强制，`writeMarker` 内部
-`mkdirSync(dirname, recursive)` 每次跑门都会重建它；目录在仓库外的盘根），
+`mkdirSync(dirname, recursive)` 每次跑门都会重建它；目录在仓库外的盘根。
+2026-12-12 已沙箱化，见下一条），
 `statSync` 歪打正着不炸。
 **门在 CI 上的红不是门错了，是它第一次有机会说真话**：这 5 个导出在批量路径里
 都有 `catch { continue; }`，单独被探针调用时却没人兜。
