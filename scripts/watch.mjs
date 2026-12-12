@@ -989,6 +989,13 @@ export function emptyState() {
     // 不是历史 —— `--health` 是另一个进程，看不到那一轮的日志与 summary，
     // 只有落盘才能让它看见写侧的事故。
     lastTickErrors: [],
+    // 抑制记录与回访（DF-018）
+    // 被抑制的候选（UNCLASSIFIABLE + too-recent）写入此数组，最多保留 500 条
+    // 每条含 { candidateId, at, why, sessionId, state, kind }
+    // 回访时写入 revisit: { at, stillWaiting, state }
+    suppressionLog: [],
+    // 全局错误兜底（DF-054）：捕获的崩溃记录，最多保留 5 条
+    lastCrash: [],
   };
 }
 
@@ -1038,6 +1045,10 @@ export function loadState(dir, { logger = null, nowMs = Date.now() } = {}) {
   // 那是把「看不见」换成「炸掉」，比原缺陷更坏。budget.sentLog / notified 同一条规矩。
   if (!Array.isArray(state.lastTickErrors)) state.lastTickErrors = [];
   else state.lastTickErrors = state.lastTickErrors.filter((e) => e && typeof e === 'object' && typeof e.msg === 'string');
+  // 新增字段的校验（DF-018 / DF-054）
+  if (!Array.isArray(state.suppressionLog)) state.suppressionLog = [];
+  if (!Array.isArray(state.lastCrash)) state.lastCrash = [];
+  if (state.lastCrash.length > 5) state.lastCrash.length = 5;
 
   // 已通知条目会永久占据去重表。会话被清理后（Claude Code 会删临时 transcript），
   // 条目就再也不会被匹配到，只会让 state.json 一路膨胀。
@@ -1086,6 +1097,39 @@ export function pruneNotified(notified, nowMs = Date.now()) {
  *  实测过两个实例（一个真身、一个 --dry-run）同时跑，真身每几小时就
  *  tick-failed 一次。现在重试几次，仍失败则抛出一条能读懂的错误——
  *  调用方看到的是「另一个实例在写」，不是一句裸的 EPERM。 */
+/** 记录一次未捕获异常到 `state.lastCrash`（DF-054）。最多保留 5 条，最新在前。
+ *
+ *  ## 为什么抽成函数
+ *
+ *  `startWatch` 的两个监听器原先各自内联了同一段拼装逻辑 —— 两份必然漂，而且
+ *  监听器本身没法单测（只在真崩溃时跑一次，测试不可能为了它把进程打崩）。
+ *  抽出来之后：记录形状（at / message / stack / stateSnapshot）、截断到 5 条、
+ *  坏输入（throw 字符串）都有直接的测试点；监听器只剩
+ *  「重读 state → 记录 → 通知 → 写盘 → 退出」。
+ *
+ *  @param {object} state 进程内的 state（原地修改）
+ *  @param {unknown} err 异常对象或 rejection 理由（字符串/undefined 都可）
+ *  @param {{ nowMs?: number }} [opts]
+ *  @returns {{at:string,message:string,stack:string|null,stateSnapshot:{notifiedKeys:string[],budgetSent:number}}}
+ *    写入的那一条记录 */
+export function recordCrash(state, err, { nowMs = Date.now() } = {}) {
+  const e = err && typeof err === 'object' ? err : null;
+  const crash = {
+    at: new Date(nowMs).toISOString(),
+    message: e && e.message !== undefined ? String(e.message) : String(err),
+    stack: e && typeof e.stack === 'string' ? e.stack : null,
+    stateSnapshot: {
+      notifiedKeys: Object.keys((state && state.notified) || {}),
+      budgetSent: Number((state && state.budget && state.budget.sent) || 0),
+    },
+  };
+  const s = state || {};
+  if (!Array.isArray(s.lastCrash)) s.lastCrash = [];
+  s.lastCrash.unshift(crash);
+  if (s.lastCrash.length > 5) s.lastCrash.length = 5;
+  return crash;
+}
+
 export function saveState(dir, state) {
   const target = asPath(dir);
   if (!target) throw new TypeError('saveState: dir 必须是字符串路径');
@@ -2187,6 +2231,10 @@ export function observationStats(dir) {
     // classify 的取值分布（'ok' / 'error'）。用于识别「旧策略时期的行」：
     // 宿主事实候选现在不调用分类器，所以新行不会再有 classify=error。
     byClass: {},
+    // 抑制错误率（DF-018）：回访时仍卡着 ÷ 被抑制总数
+    suppressionErrorRate: null,
+    suppressionRevisited: 0,
+    suppressionTotal: 0,
   };
   if (!rows.length) return res;
 
@@ -2244,6 +2292,30 @@ export function observationStats(dir) {
       n,
       kinds: [...cross.get(state).entries()].sort((a, b) => b[1] - a[1]).slice(0, 4),
     }));
+
+  // 计算抑制错误率：从 state.json 读取 suppressionLog
+  try {
+    const statePath = join(dir, 'state.json');
+    if (existsSync(statePath)) {
+      const state = JSON.parse(readFileSync(statePath, 'utf8'));
+      if (state.suppressionLog && Array.isArray(state.suppressionLog)) {
+        let revisited = 0;
+        let stillWaiting = 0;
+        for (const entry of state.suppressionLog) {
+          if (entry.revisit) {
+            revisited++;
+            if (entry.revisit.stillWaiting) stillWaiting++;
+          }
+        }
+        res.suppressionRevisited = revisited;
+        res.suppressionTotal = state.suppressionLog.length;
+        if (revisited > 0) {
+          res.suppressionErrorRate = stillWaiting / revisited;
+        }
+      }
+    }
+  } catch { /* 忽略读取错误 */ }
+
   return res;
 }
 
@@ -2296,6 +2368,10 @@ export function formatStats(stats, { minIdleSec = UNCLASSIFIABLE_MIN_IDLE_SEC } 
   lines.push('按 state 交叉：');
   for (const row of s.byState) {
     lines.push(`  ${row.state} → ${row.kinds.map(([k, n]) => `${k} ${n}`).join(' / ')}`);
+  }
+  // 抑制错误率（DF-018）
+  if (typeof s.suppressionErrorRate === 'number' && s.suppressionRevisited > 0) {
+    lines.push(`抑制错误率：${(s.suppressionErrorRate * 100).toFixed(1)}%（${s.suppressionRevisited} 条回访中 ${Math.round(s.suppressionErrorRate * s.suppressionRevisited)} 条仍在等待，共 ${s.suppressionTotal} 条被抑制）`);
   }
   return lines.join('\n');
 }
@@ -2553,6 +2629,11 @@ export async function dispatchCandidates(candidates, {
     // 等 idleSec 涨过门槛时同一轮就能正常走后面的流程。
     if (!isHostFact && obs && obs.classify !== 'error' && tooRecentToNotify(obs.kind, c.idleSec ?? obs.idleSec, minIdle)) {
       const idle = c.idleSec ?? obs.idleSec;
+      const candidateId = `${c.sessionId}|${c.state}|${c.reason}`;
+      state.suppressionLog = state.suppressionLog || [];
+      state.suppressionLog.push({ candidateId, at: new Date(nowMs).toISOString(), why: 'unclassifiable-too-recent', sessionId: c.sessionId, state: c.state, kind: obs.kind });
+      // 只保留最近 500 条
+      if (state.suppressionLog.length > 500) state.suppressionLog = state.suppressionLog.slice(-500);
       summary.suppressed.push({ key, sessionId: c.sessionId, why: 'unclassifiable-too-recent', kind: obs.kind, idleSec: idle });
       summary.observations.push({ ...obs, idleSec: idle, notified: false, why: 'unclassifiable-too-recent' });
       if (logger) logger.info(`suppressed ${c.state} kind=${obs.kind} idle=${idle}s<${minIdle}s session=${c.sessionId}`);
@@ -2982,6 +3063,35 @@ export async function runTick({
     // 而成功的 tick 本该让它消失 —— 一个表达「正在跑」的标记在跑完之后仍然存在，
     // 那它就是一句永久的谎话。
     delete state.tickStartedAt;
+
+    // 抑制记录回访（DF-018）：检查是否有过 5 分钟以上且未回访的抑制记录
+    // 回访时重新探测该会话的当前状态
+    const TOO_RECENT_MS = unclassifiableMinIdleSec(env) * 1000;
+    if (state.suppressionLog && state.suppressionLog.length) {
+      for (const entry of state.suppressionLog) {
+        if (entry.revisit) continue; // 已回访
+        const entryAt = Date.parse(entry.at);
+        if (!Number.isFinite(entryAt)) continue;
+        if (nowMs - entryAt < TOO_RECENT_MS) continue; // 还没过 5 分钟
+
+        // 回访：重新探测该会话。取数路径与正常等待探针同一条 ——
+        // `root` / `projectsRoot` 在 runTick 顶部已算好；上一版拼的是
+        // `defaultStateDir(env).replace('Overwatch','projects')`，而状态目录与
+        // Claude 配置目录根本不是同一个根，那个路径永远不存在，probeWaiting
+        // 直接返回空 → 每条回访都会被记成「不再等待」（假的正确率）。
+        try {
+          const waiting = probeWaiting(join(root, 'sessions'), { nowMs, projectsRoot });
+          const sess = waiting.found.find(f => f.sessionId === entry.sessionId);
+          const stillWaiting = !!sess && sess.state === 'WAITING';
+          entry.revisit = { at: new Date(nowMs).toISOString(), stillWaiting, state: sess?.state || 'UNKNOWN' };
+        } catch {
+          entry.revisit = { at: new Date(nowMs).toISOString(), stillWaiting: false, state: 'PROBE_FAILED' };
+        }
+      }
+      // 清理过旧的记录（保留最近 500 条）
+      if (state.suppressionLog.length > 500) state.suppressionLog = state.suppressionLog.slice(-500);
+    }
+
     saveState(stateDir, state);
     // 见证文件**每次保存后**更新，而不是只在启动时写。
     // 只在启动时写的话，一个跑了一周的进程会把 lastSavedAt 停在一周前，
@@ -3056,6 +3166,39 @@ export async function startWatch({
       // 判不了 ≠ 可以启动，也 ≠ 不许启动。这里**放行但留痕**，理由见 checkSingleton 的注释。
       if (log && typeof log.warn === 'function') log.warn(`singleton-check: ${guard.reason}`);
     }
+  }
+
+  // 全局错误兜底（DF-054）：捕获未处理异常，写入 state.lastCrash 并尝试桌面通知。
+  // 不在主进程里重启（避免崩溃循环 DF-106），而是退出进程，由外部单例守卫与 VBS 启动器负责重启。
+  //
+  // 2026-12-12 修正：上一版两个监听器各内联了一段拼装逻辑，但 `state` 在
+  // `startWatch` 作用域里根本不存在 —— ReferenceError 被监听器自己的 catch 吞掉，
+  // 「记录现场」与「通知」从未执行过。现在：
+  //   · 崩溃时从磁盘**重读** state（崩溃发生在 tick 中途时，进程内没有一份
+  //     可靠的当前 state；磁盘上的就是最近一次保存的现场）；
+  //   · 记录形状抽进 `recordCrash()`，监听器只剩「重读 → 记录 → 通知 → 写盘 → 退出」。
+  if (!dryRun) {
+    const handleFatal = async (err, label) => {
+      try {
+        const { state } = loadState(stateDir, { logger: null });
+        const crash = recordCrash(state, err);
+        if (log) log.error(`${label}: ${crash.message}\n${crash.stack}`);
+        // 尝试桌面通知
+        try {
+          const n = notifier || (async () => {});
+          await n({
+            title: 'UntilDone 守护进程崩溃',
+            body: '守护进程已意外退出，已尝试记录现场。',
+            tag: 'watch-crash',
+          });
+        } catch { /* 通知失败不打断 */ }
+        // 写入 state.json
+        await saveState(stateDir, state);
+      } catch { /* 不抛 */ }
+      process.exit(1);
+    };
+    process.on('uncaughtException', (err) => { handleFatal(err, 'uncaughtException'); });
+    process.on('unhandledRejection', (reason) => { handleFatal(reason, 'unhandledRejection'); });
   }
 
   // **判活端点必须在第一轮 tick 之前建好**（DF-092）。
@@ -3356,7 +3499,7 @@ export const HEALTH_PERIODS = Object.freeze({
  *  `judge` 只能是异步的（`judgeProcess` 默认就是）—— 传同步函数会在 `await` 时被
  *  当成普通值，仍然是对的（`await` 一个非 Promise 是合法的），所以注入假判据的测试
  *  不必跟着改成 async。 */
-export async function healthCheck(state, { nowMs = Date.now(), periods = HEALTH_PERIODS, logHealth = undefined, procWitness = undefined, procWitnessState = undefined, judge = judgeProcess } = {}) {
+export async function healthCheck(state, { nowMs = Date.now(), periods = HEALTH_PERIODS, logHealth = undefined, procWitness = undefined, procWitnessState = undefined, judge = judgeProcess, stateDir = undefined } = {}) {
   const layers = [];
   const reasons = [];
   // 「这一轮正在进行中」的产物：tick 开头写的标记（DF-102）。
@@ -3501,6 +3644,28 @@ export async function healthCheck(state, { nowMs = Date.now(), periods = HEALTH_
   // 也能把「没有在工作」与「在工作但判活依据写不出来」分开说 —— 后者说成前者是假话。
   const witnessOnly = witnessReasonCount > 0 && witnessReasonCount === reasons.length;
 
+  // state-lost 检测（DF-054 / DF-020）：见证文件有保存记录但 state.json 缺失。
+  //
+  // 复用 DF-020 的见证文件机制，但**只检测、不通知**：`healthCheck` 是只读判据
+  // （doctor / TUI / `--health` 都会调它），在其中发桌面通知会给只读命令制造副作用，
+  // 且没有持久化的去重位（每次刷新都会再弹一次）。通知的职责留在两处：
+  // 崩溃兜底（`uncaughtException` / `unhandledRejection`）与 `formatHealth` 的
+  // 处置输出。
+  //
+  // **stateDir 必须由调用方显式传入**（2026-12-12 修正）：上一版在函数体里直接
+  // 引用了一个不存在的 `stateDir`，ReferenceError 被 catch 吞掉 ——
+  // state-lost 永远为 false，一个永远不会说话的健康判据（验收实测抓出）。
+  // 判不了（读不出见证）与「没有丢失」分开：读失败不置 true，也不改变别的结论。
+  let stateLost = false;
+  if (typeof stateDir === 'string' && stateDir) {
+    try {
+      const witness = readWitness(stateDir);
+      if (witness && witness.saves > 0 && !existsSync(statePath(stateDir))) {
+        stateLost = true;
+      }
+    } catch { /* 读不出见证 = 判不了；不让它把 --health 炸掉 */ }
+  }
+
   // 进程层（DF-028）。**只在心跳已经停了的时候才说话。**
   //
   // 为什么不在健康时也报一句「进程还在」：healthy 时那一条提供零信息 ——
@@ -3543,7 +3708,7 @@ export async function healthCheck(state, { nowMs = Date.now(), periods = HEALTH_
     layers.push({ name: 'proc', verdict: processVerdict.verdict, alive: processVerdict.alive, reason: processVerdict.reason });
   }
 
-  return { healthy: reasons.length === 0, reasons, layers, process: processVerdict, inTick, tickAgeMs: hasTickMark ? nowMs - tickAt : null, witnessOnly };
+  return { healthy: reasons.length === 0, reasons, layers, process: processVerdict, inTick, tickAgeMs: hasTickMark ? nowMs - tickAt : null, witnessOnly, stateLost, lastCrash: Array.isArray(state.lastCrash) ? state.lastCrash : null };
 }
 
 function fmtAge(ms) {
@@ -3629,6 +3794,13 @@ export function formatHealth(result) {
     lines.push('  进程若在此后退出，下一次 `--health` 会拿旧见证给出一个**看起来确定**的错误结论。');
     lines.push('处置：先查写失败的原因（文件占用 EPERM/EBUSY、杀软扫描、磁盘满、路径被建成目录），');
     lines.push('  修好之前**不要**根据「进程已退出 / 卡住了」的结论做重启决定。');
+  } else if (result.stateLost) {
+    lines.push('判定：**状态目录丢失（state-lost）**。');
+    lines.push('  见证文件显示有保存记录，但 state.json 与观察日志都不在了。');
+    if (result.lastCrash && result.lastCrash.length) {
+      lines.push(`  最近一次崩溃：${result.lastCrash[0].at} — ${result.lastCrash[0].message}`);
+    }
+    lines.push('处置：检查是否被清理工具误删，或磁盘故障。进程已从空状态继续运行。');
   } else {
     lines.push('判定：**没有在工作**。');
     for (const r of result.reasons) lines.push(`  - ${r}`);
@@ -3749,6 +3921,8 @@ async function main(argv) {
       logHealth: readLogHealth(dir),
       procWitness: witnessState.witness,
       procWitnessState: witnessState,
+      // state-lost 检测需要状态目录（见 healthCheck 内注释）。
+      stateDir: dir,
     });
     if (flags.has('--json')) {
       console.log(JSON.stringify({ generatedAt: new Date().toISOString(), ...r }, null, 2));
@@ -3783,6 +3957,7 @@ async function main(argv) {
           logHealth: readLogHealth(dir),
           procWitness: ws.witness,
           procWitnessState: ws,
+          stateDir: dir,
         });
         if (h && h.healthy === false) {
           console.log('');

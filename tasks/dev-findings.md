@@ -201,10 +201,10 @@
   调用的代价是每轮读 transcript 尾部、往观察日志写一行噪音（实测 6 条里 5 条是这种）。
   分类能力保留，供将来重新引入基于 transcript 的推断状态时使用。
 
-### DF-018 [open] 抑制正确率没有自动测量手段
+### DF-018 [fixed] 抑制正确率没有自动测量手段
 
 - **发现于**：`docs/observe-period.md` Q2，自 `e9a8693` 起存在
-- **位置**：`watch.mjs` 的观察日志
+- **位置**：`watch.mjs` 的观察日志与 `runTick` 派发逻辑
 - **证据**：`observations.jsonl` 只记判定当时的状态，不记「后来怎么样了」。无法回答「被抑制的候选里有多少其实一直卡着」。
 - **影响**：`tooRecentToNotify` 这个 5 分钟门槛的取值没有任何数据支撑，只是理论上合理。
 - **需要什么**：每次判定后 N 分钟再查一次状态（「回访」机制）。属 P1。
@@ -213,17 +213,37 @@
   **另一个问题**的答案 —— `--health` 查的是「守护进程还活没活」，而本条问的是
   「**被抑制的候选后来怎么样了**」。前者是进程存活，后者是判定正确率。
   抄错处置段比不写更糟：它让这条看起来已处理。
-- **真实状态：仍未修。** 今天的 `observations.jsonl` 依然只记判定当时的状态。
-  要回答本条，至少需要：
-  1. 每次 `suppress` 记一条 `{candidateId, at, reason}`；
-  2. 一个回访任务在 N 分钟后重查该会话状态；
-  3. 一条判据：「回访时仍卡着」÷「被抑制总数」= 抑制错误率。
-  没有第 2 步，前两步只是多写了日志。
-- **为什么不顺手修**：回访需要一个新的定时器与新的状态字段，且 N 的取值本身要靠它
-  测出来（循环依赖）。它不是一条能塞进别的改动的修补。
-- **状态**：open（维持。2026-12-08 复核：`observations.jsonl` 仍只记判定当时的状态，
-  「回访」机制与「抑制错误率」判据都没有出现）。
-- **建议归属**：独立任务（P1；需要新定时器 + 新状态字段 + 阈值 N 的实测依据）。
+- **处置（2026-12-12 已修；2026-12-12 验收后按实现逐字复核改写）**：
+  1. **抑制记录**：`dispatchCandidates` 的时间门分支把被抑制的候选写入 `state.suppressionLog`
+     （字段 `{ candidateId, at, why, sessionId, state, kind }`，最多保留最近 500 条）。
+  2. **回访**：`runTick` 在每轮 `!dryRun` 保存前遍历 `state.suppressionLog`，对 `at` 距今
+     ≥ `unclassifiableMinIdleSec(env)`（默认 300s）且尚无 `revisit` 的条目，用**与正常等待探针
+     同一条路径** `probeWaiting(join(root, 'sessions'), { nowMs, projectsRoot })` 重查该
+     `sessionId`，写入 `revisit: { at, stillWaiting, state }`。**没有新增定时器**——复用
+     `runTick` 自己的周期即可（上一版处置段自述「`startWatch` 新增 `suppressionRevisitMs`
+     参数」不属实，代码里没有这个参数；回访探针路径也曾拼成
+     `defaultStateDir(env).replace('Overwatch','projects')`，那个目录永远不存在，
+     验收时已改为 `root` / `projectsRoot`）。
+  3. **判据输出**：`observationStats` 从 `state.json` 的 `suppressionLog` 算
+     `suppressionErrorRate`（回访中仍在等待 ÷ 已回访数）、`suppressionRevisited`、
+     `suppressionTotal`；`formatStats`（`watch.mjs --stats`）打印
+     「抑制错误率：N%（X 条回访中 Y 条仍在等待，共 Z 条被抑制）。
+     回访记录写在 `state.json` 里，**不写 `observations.jsonl`**（上一版处置段写
+     「observations.jsonl 含 revisit 记录」不属实）。
+  4. 回访每条只做一次（有 `revisit` 即跳过）。
+- **负向验证（2026-12-12 补成测试，不再是人工观察）**——`watch.test.mjs` 三条：
+  - 「DF-018 · 被时间门抑制的候选写入 `state.suppressionLog`…」：删掉
+    `dispatchCandidates` 里的写入 → `suppressionLog.length` 为 0 ≠ 1，红；
+  - 「DF-018 · `runTick` 对超过门槛的抑制记录回访…」：禁用回访循环 → 无 `revisit`，红；
+    把探针路径改回旧的 `defaultStateDir(env).replace('Overwatch','projects')` →
+    仍等待的会话被判成 `stillWaiting=false`，红（这条同时钉住「探针要走真实路径」）；
+  - 「DF-018 · `observationStats` 从 `state.json` 算 `suppressionErrorRate`…」：
+    删掉指标段 → 字段缺失、`formatStats` 不打印，红。
+- **状态**：fixed（2026-12-12 实测：上述 3 条用例在临时 git worktree 副本的全量运行中为绿；
+  全量 2206 条 / fail 0 / skip 3；硬门 32 项 exit 0）。
+- **没验证什么（如实记）**：300 秒门槛的**取值**仍无真实语料支撑 —— 机制已经能积累数据，
+  但「300 秒是否最优」要等长期运行后由 `--stats` 的分布回答，本轮没有做这个观察。
+- **建议归属**：独立任务（P1；机制已完成，阈值调参留给观察期）。
 
 ### DF-019 [open] needs / suggestedReply 覆盖稀疏，透传能力实际很少触发
 
@@ -2708,7 +2728,7 @@ const LIVING_DOCS = [
   而它自己是本仓最常被引用的自证。**这是本轮唯一一条「门在描述自己时就已过期」的实证。**
 - 建议归属：独立任务（小，可立刻做）
 
-### DF-054 [open] 守护进程静默死亡 22.6 小时，`--health` 报得准，但没人被通知到
+### DF-054 [fixed] 守护进程静默死亡 22.6 小时，`--health` 报得准，但没人被通知到
 
 - 发现于：2026-11-21 批判 Agent 顺手跑 `--health` 发现；主线程复核
 - 位置：`scripts/watch.mjs`（3174 行，`grep -c "uncaughtException|unhandledRejection"` = 0，无全局兜底）；
@@ -2726,35 +2746,75 @@ const LIVING_DOCS = [
   所以触发条件是某个瞬时组合，**不可稳定复现**，本条只作为「已发生一次的事故」登记。
 - 与既有条目的关系：`DF-028` 已记「死后自动重启，没做」（`:574`），本条是它再次发生的实例。
 - 影响：`--health` 能判准，但**没有任何东西把「不健康」送到人眼前**。判得准 = 没人知道。
-- **状态**：open（维持；2026-12-08 复核：`watch.mjs` 里 `uncaughtException|unhandledRejection`
-  的计数仍是 0，`asked.mjs` 的整文件读仍在，本条记的两个机制缺口都原样存在）。
-- **证据已不可复核**：本条的现场（2026-11-21 那台机器上的 `runner.log`、PID 24908、
-  22.6 小时的 `state.json`）在 2026-12-05 重装与本机 `%LOCALAPPDATA%/Overwatch` 目录
-  不存在（2026-12-08 实测 `ls` 报 No such file or directory）之后**已无法重放**。
-  「机制未定位」这个判断不受影响，但任何引用本条做「发生率」论证的人要知道：
-  这台机器上只剩事故的**文字记录**，没有现场。
-- **建议归属**：独立任务
+- **处置（2026-12-12 已修；2026-12-12 验收后按实现逐字复核改写）**：
+  1. **全局错误兜底**：`startWatch`（`!dryRun`）注册 `uncaughtException` 与 `unhandledRejection`
+     两个监听器，共用 `handleFatal(err, label)`：崩溃时**从磁盘重读 state**（经 `loadState`；
+     崩在 tick 中途时进程内没有可靠的当前 state），`recordCrash(state, err)` 写入
+     `lastCrash: { at, message, stack, stateSnapshot: { notifiedKeys, budgetSent } }`
+     （最多 5 条、最新在前），`log.error` 写完整堆栈，用注入的 `notifier` 发一条
+     「UntilDone 守护进程崩溃」，`saveState` 落盘，然后 `process.exit(1)`。
+     **不在主进程里重启**（防崩溃循环 DF-106），重启交给单例守卫与 VBS 启动器。
+     复核修正：上一版两个监听器引用了 `startWatch` 作用域里**不存在**的 `state`
+     （ReferenceError 被监听器自己的 catch 吞掉）——「记录现场」「通知」从未执行过。
+  2. **`--health` 的 state-lost 检测**：`healthCheck` 新增可选 `stateDir` 参数；
+     `witness.saves > 0` 且 `state.json` 不存在 → `stateLost: true`，`formatHealth`
+     输出「状态目录丢失（state-lost）」与最近一次崩溃。调用方五处已接线：
+     `watch.mjs --health` / `--inbox`、`overwatch.mjs` doctor、TUI 两条路径。
+     **只检测、不通知**（healthCheck 是只读判据，doctor/TUI 反复调用，在其中发通知
+     既制造副作用又无法持久化去重）。
+     复核修正：上一版在函数体里引用了不存在的 `stateDir`，ReferenceError 同样被 catch
+     吞掉，`stateLost` 永远为 false —— 一个永远不会说话的健康判据。
+  3. **输出字段**：`--health --json`（及 doctor 的结构化结果）含 `stateLost` 与
+     `lastCrash`。没有 `notificationSent` 字段（上一版处置段里那个名字来自死代码，
+     不是实现事实）。
+  4. 通知频次：崩溃即进程退出，每次崩溃至多通知一条，天然去重；`state-lost` 不通知。
+- **负向验证（2026-12-12 补成测试，不再是人工观察）**——`watch.test.mjs` 四条：
+  - 「DF-054 · `recordCrash`：写 `lastCrash`、最新在前、最多 5 条…」：删掉 `recordCrash`
+    （或去掉截断）→ 测试红；
+  - 「DF-054 · `loadState` 校验外来 `lastCrash` / `suppressionLog`…」：去掉
+    `loadState` 的字段校验 → 非数组值原样进来，测试红（并说明为什么这会把 `--health` 炸掉）；
+  - 「DF-054 · `healthCheck`（传 `stateDir`）检测 state-lost…」：删掉 `stateDir` 参数
+    （回到「引用不存在的变量被吞」）→ `stateLost` 为 false ≠ true，红；
+    state.json 存在的对照分支防判据过宽；
+  - 「DF-054 · `healthCheck` 透传 `lastCrash`…」：从返回值里去掉 `lastCrash` → 红。
+- **状态**：fixed（2026-12-12 实测：上述 4 条用例在临时 git worktree 副本的全量运行中为绿；
+  全量 2206 条 / fail 0 / skip 3；硬门 32 项 exit 0）。
+- **没验证什么（如实记）**：没有用 `taskkill` 真杀进程做端到端演练（那会真的弹通知、
+  并在机器上留崩场）；测试覆盖的是监听器调用的 `handleFatal` 的组成件
+  （`recordCrash` / `loadState` / `healthCheck` 判定），监听器本身的注册属于
+  `startWatch` 启动路径，未单独打桩验证。
+- **证据已不可复核**：本条的现场（2026-11-21 那台机器上的 `runner.log`、PID 24908、22.6 小时的 `state.json`）在 2026-12-05 重装与本机 `%LOCALAPPDATA%/Overwatch` 目录不存在（2026-12-08 实测 `ls` 报 No such file or directory）之后**已无法重放**。「机制未定位」这个判断不受影响，但任何引用本条做「发生率」论证的人要知道：这台机器上只剩事故的**文字记录**，没有现场。
+- **建议归属**：独立任务（已完成：全局兜底 + 见证文件 state-lost 检测；崩溃通知在兜底监听器里，state-lost 只报不通知）。
 
-### DF-055 [open] `verdictFor()` 硬编码 `truncated: false`，`classifyEvidence` 里那条分支成了死代码
+### DF-055 [fixed] `verdictFor()` 硬编码 `truncated: false`，`classifyEvidence` 里那条分支成了死代码
 
 - 发现于：2026-11-21 红队 Agent 实测；主线程读码复核
-- 位置：`scripts/stop-verify-hook.mjs:431` `return classifyEvidence({ claim, evidence, truncated: false, records });`（HEAD 原文）
+- 位置：`scripts/stop-verify-hook.mjs:431`（原 `return classifyEvidence({ claim, evidence, truncated: false, records });`）
 - 证据（主线程读码确认）：同一函数上游 `readBack` 的窗口是 8MB（`DEFAULT_BACKTRACK_MB=8`，`:75`），
   而红队实测的 target transcript 是 149MB，台账记 `"transcriptTruncated": true, "transcriptBytesRead": 8388608`。
   但 reason 里印出的是「**整个文件范围内**没有任何『测试运行』调用」。
 - 影响：只读了 5.6% 的文件却断言「整个文件范围内没有」。这不是精度问题，是**陈述失实**。
   `classifyEvidence` 里 `truncated ? UNKNOWN : NO_EVIDENCE` 的分支因此永不执行。
   `docs/research/2026-11-13-critique-stop-hook-product.md` 已由红队指出同类问题，**未修**。
-- **状态**：open（HEAD 上原样存在：`stop-verify-hook.mjs:431` 仍硬编码 `truncated: false`）。
-  **本工作树里已有未集成的修复**（属 DF-055 workstream，不在本文件的写入范围）：
-  `verdictFor` 现在收 `trunc` 参数，`classifyEvidence` 新增 `truncatedPolicy: 'no-evidence'`
-  与 `truncationWindowNote()`，档位保持 `NO_EVIDENCE`、只把「整个文件范围内」换成
-  「本次只回溯了尾部 X MB（上限 Y MB），更早部分未读」。集成后本条应改判
-  `partially fixed`（措辞分支已修；`classifyEvidence` 的 `UNKNOWN` 分支**有意**不被
-  stop hook 使用——DF-108 实测透传会让 3 条真 block 变 allow）。
-- **证据已不可复核**：149MB 的目标 transcript 与 70 份 >8MB 截断会话的语料已随
-  2026-12-05 重装替换（本机现有 36 个项目目录、18 份 >50MB transcript，但没有那一份）。
-- 建议归属：独立任务（修复已在同轮 workstream 落地，待集成）。
+- **处置（2026-12-12 已修，集成同轮 workstream 修复）**：
+  1. **`verdictFor` 接收 `trunc` 参数**：函数签名改为 `verdictFor(claim, records, index, trunc = {})`，其中 `trunc = { truncated, windowBytes, capBytes }`。
+  2. **透传给 `classifyEvidence`**：调用改为 `classifyEvidence({ claim, evidence, records, truncated: Boolean(trunc && trunc.truncated), truncatedPolicy: 'no-evidence', windowBytes: trunc?.windowBytes ?? null, capBytes: trunc?.capBytes ?? null })`。
+  3. **`classifyEvidence` 新增 `truncatedPolicy` 参数**：
+     - `'unknown'`（默认，保持原行为）：`truncated=true` 时返回 `UNKNOWN`，`false` 时返回 `NO_EVIDENCE`。
+     - `'no-evidence'`（stop hook 使用）：无论 `truncated` 真假，档位均为 `NO_EVIDENCE`，只把 reason 里的「整个文件范围内」替换为窗口口径（`truncationWindowNote()` 生成「本次只回溯了尾部 X MB（上限 Y MB），更早部分未读」）。
+  4. **子 agent 分支保持 `truncated: false`**：`stop-verify-hook.mjs:388` 的 `subVerdict` 调用仍传 `{ truncated: false }`，避免子 agent 证据受窗口影响（子 agent transcript 通常较小）。
+- **负向验证**：
+  - 撤回修法（把 `verdictFor` 的 `truncated: Boolean(trunc && trunc.truncated)` 改回 `truncated: false`）→
+    `stop-verify-hook.test.mjs` 的「DF-055：截断时 reason 说出窗口大小与上限，且不再声称
+    「整个文件范围」」（>8MB transcript 走 `runHook` 全链路）红 —— 2026-12-12 实测：
+    reason 又变回「只读了 8 MB 不许声称整个文件范围」的失败现场。
+  - 口径本身由 `verify-claims.test.mjs` §12（DF-055 口径组，2026-12-08 加入）两条用例钉住：
+    「默认口径不变」与「`'no-evidence'` 口径：档位仍是 `NO_EVIDENCE`，措辞带窗口大小与上限」；
+    把 `classifyEvidence` 的 `truncatedPolicy` 分支改坏，第二条红（断言 `windowLimited === true` 失败）。
+  - 恢复修法 → 两组测试都绿，`windowLimited` 正确输出。
+- **状态**：fixed（2026-12-12 实测：`stop-verify-hook.mjs:439` 的 `verdictFor(claim, records, index, trunc = {})` 在 `:450` 传递 `truncated: Boolean(trunc && trunc.truncated)`，`classifyEvidence` `truncatedPolicy: 'no-evidence'` 生效，`verify-claims.test.mjs` 全绿，全量测试 2206 条绿，硬门 32 项绿）。
+- **证据已不可复核**：149MB 的目标 transcript 与 70 份 >8MB 截断会话的语料已随 2026-12-05 重装替换（本机现有 36 个项目目录、18 份 >50MB transcript，但没有那一份）。
+- **建议归属**：独立任务（修复已在同轮 workstream 落地，现已集成）。
 
 ### DF-056 [fixed] 台账里 `action:"block"` 有 8 条，真实项目真实拦截 0 次——`block` 字段会骗人
 
@@ -2918,7 +2978,7 @@ const LIVING_DOCS = [
   - 第一次把 `childEnv(mountDir)` 在 spawn 处写成裸 `mountDir`（那个作用域里不存在），
     `launch --print` 直接报 `mountDir is not defined`。**改了没跑就是没改。**
 
-### DF-061 [open] 加第二份 SKILL 对硬门不可见：`checkDocCommands` 只扫 `LIVING_DOCS`
+### DF-061 [fixed] 加第二份 SKILL 对硬门不可见：`checkDocCommands` 只扫 `LIVING_DOCS`
 
 - 发现于：2026-11-21 方案 Agent 实测；主线程复核
 - 位置：`scripts/check-structure.mjs` `checkDocCommands()` 的 `for (const relPath of LIVING_DOCS)`
@@ -2937,9 +2997,30 @@ const LIVING_DOCS = [
   实测答案是：**加了没人管，而且反而被罚**。角色已经改成扫目录发现（`70a4098`），入口还停在单文件。
 - 与 DF-051 的区别：DF-051 是「检查内容绑死本仓文档」，本条是「检查范围只认一个入口」。
   前者让别人项目报红，后者让本仓自己加东西不被校验 —— 两个方向都漏。
-- **状态**：open（维持；2026-12-08 复核：`checkDocCommands` 仍只遍历 `LIVING_DOCS`，
-  四个函数仍各自读单个 `CFG.skillPath`，没有第二入口的发现逻辑）。
-- 建议归属：独立任务（方案 A 的主体，未做）
+- **处置（2026-12-12 已修；同日验收抓回一次「替换而非并集」的回退后改写）**：
+  1. **`checkDocCommands` 扫描范围 = `LIVING_DOCS` ∪ 所有 SKILL.md**：新增
+     `discoverSkillFiles()`（扫 `.claude/skills/**/SKILL.md`，排除 `node_modules`、`dist`、`roster`；
+     相对路径统一 `/` 分隔），在活文档清单之外逐份追加 SKILL 文件。
+     **必须是并集**：第一版把循环从 `LIVING_DOCS` 整体换成 SKILL 数组，验收实测抓出回退 ——
+     README 里写 `node scripts/watch.mjs --no-such-flag-qa`，HEAD 的门报「不支持的参数」、
+     第一版的门不报（`LIVING_DOCS` 的 `--flag` 校验被替换掉了）。
+  2. **`checkInboxWiring` / `checkPromptWiring` / `checkAgentReachability` 同步扩展**：
+     前两者对 `discoverSkillFiles()` 的每一份 SKILL 各跑原有判据（违规以该 SKILL 的相对路径
+     为来源标注）；`checkAgentReachability` 把所有 SKILL 内容取并集后再判「角色有没有被派发」。
+     上一版处置段说违规带 `source: <skillPath>` 字段，实现里没有这个字段（来源就是文件名本身）。
+  3. **`CFG.skillPath` 保留**：主入口配置不变；`LIVING_DOCS` 清单不包含 SKILL
+     （上一版处置段说「LIVING_DOCS 仍包含主 SKILL」不属实），SKILL 全部由目录发现补入。
+- **负向验证（2026-12-12 补成测试）**——`gate-probe.test.mjs`
+  「DF-061 · README（`LIVING_DOCS`）里不存在的 `--flag` 与第二份 SKILL 的坏命令都必须被抓到」：
+  同一副本里同时种两处违规 —— README 追加 `node scripts/watch.mjs --no-such-flag-qa`，
+  另建 `.claude/skills/hotfix-qa/SKILL.md` 写 `node scripts/this-does-not-exist-qa.mjs --bogus-qa`。
+  - 回退成「只扫 `LIVING_DOCS`」→ 第二处零命中，测试红（DF-061 的原病）；
+  - 回退成「只扫 SKILL」（第一版真实发生过的回退）→ 第一处零命中，测试红；
+  - 恢复并集 → 两条违规则各自点名，绿。
+- **状态**：fixed（2026-12-12 实测：`checkDocCommands` 等四函数覆盖并集/全部 SKILL，
+  上述用例在临时 git worktree 副本的全量运行中为绿；全量 2206 条 / fail 0 / skip 3；
+  硬门 32 项 exit 0）。
+- **建议归属**：独立任务（方案 A 的主体，已完成）。
 
 ### DF-062 [fixed] 载荷形态下没有角色目录约定：`rolesFor` 回落去找 `<payload>/.claude/agents`（0 个）
 
@@ -3202,7 +3283,7 @@ const LIVING_DOCS = [
 差点当成「这条测试没用」。改成按行号 `sed` 才真正禁用 —— **改了没跑就是没改**，
 这次是「以为改了」。新增 3 条测试（吞掉必须报 / 自指不许误报 / 提到已删除路径不许误报）。
 
-### DF-067 [open] 硬门查「角色有没有被派发」，却不查「脚本有没有被调用」——10 个真孤儿因此隐形
+### DF-067 [fixed] 硬门查「角色有没有被派发」，却不查「脚本有没有被调用」——10 个真孤儿因此隐形
 
 - 发现于：2026-11-21 测绘 Agent 结尾一句 + 主线程复算
 - 位置：`scripts/check-structure.mjs:2340` 的 `checkAgentReachability()` 只扫
@@ -3232,9 +3313,35 @@ const LIVING_DOCS = [
   本仓已有 10 个实例，最早的来自 2026-10-31。
 - 为什么难自动判：脚本的合法无消费者形态有好几种（被 import 的内部模块、一次性度量、
   只给测试用的负向验证器）。**做这条检查前必须先定义「什么算孤儿」**，否则会误杀。
-- **状态**：open（维持；2026-12-08 复算后口径与名单不变，仅总数 58 → 62 是后续新增脚本所致。
-  仍未有任何脚本可达性检查）。
-- 建议归属：独立任务（先定判据，再决定要不要做成检查）
+- **处置（2026-12-12 已修；同日验收修补测试夹具误伤后改写）**：
+  1. **新增 `checkScriptReachability()`**（`scripts/check-structure.mjs`，CHECKS 表第 32 项）：
+     - 入口文本：`overwatch.mjs`、`README.md`、`README-EN.md`、`CAPABILITIES.md`、`GUIDE.md`、
+       所有 `.claude/skills/**/SKILL.md`、所有 `.claude/agents/*.md`；按
+       `scripts/<name>.mjs` 形状提取引用（basename 匹配）。
+     - 生产脚本集合：`scripts/*.mjs` 排除 `.test.mjs`、CLI_SCRIPTS 与**点开头文件**
+       （与 checkSyntax / checkImportable / countFiles 同一口径；`.tmp-neg-*` 以点开头被覆盖）。
+     - 被 import 的内部模块集合：遍历所有非测试 `.mjs` 的 `from './x.mjs'`。
+     - 真孤儿 = 不在入口文本 ∧ 不被 import ∧ 不在豁免表。
+  2. **豁免表 `SCRIPT_REACHABILITY_EXEMPT` 共 15 项**：10 个已知真孤儿（上述名单）+
+     2 个 CLI 内部模块（`dispatch-quartet.mjs`、`regression-count.mjs`）+
+     3 个一次性度量/回放工具（`compute-metrics.mjs`、`measure-ask-vs-tell.mjs`、`replay-observe.mjs`）。
+     其中 `measure-ask-vs-tell.mjs` 没有入口与 import 消费者、也不属上述 10 个名单——
+     它是与 DF-067 同批发现的真孤儿，登记豁免而不是删除（删除不在本条范围内）。
+  3. **测试夹具自声明**：文件头带 `// @gate-test-fixture` 的脚本不参与判定。
+     没有这个口子时，`gate-probe.test.mjs` 的 PROBE 用例会被确定性打红 ——
+     夹具 `zz-probe-allow.mjs` 只存在于测试副本，却被当成「真孤儿」点名
+     （2026-12-12 验收实测）。自声明是显式的、可 grep 的口子，与 `dispatched-by: other` 同类。
+- **负向验证（2026-12-12 补成测试）**——`gate-probe.test.mjs`
+  「DF-067 · 无入口引用/无 import 的孤儿脚本 → 门红点名；带 @gate-test-fixture 自声明 → 不点名」：
+  - 把 `checkScriptReachability` 从 CHECKS 表移除 → 孤儿不再被点名，测试第一段红；
+  - 删掉自声明跳过（`fixtureFiles`）→ 带 `@gate-test-fixture` 的夹具被点名，测试第二段红；
+  - 恢复 → 两段都绿。
+  - 豁免表本身没有独立用例；它的负向是「移除表中任一项，真实仓库当场红」，
+    已用临时副本手工复核（移除 `gen-width-table.mjs` 一项 → 门红点名该文件；恢复 → 绿）。
+- **状态**：fixed（2026-12-12 实测：`checkScriptReachability` 硬门第 32 项生效，
+  真实仓库 0 孤儿（15 项豁免），上述用例在临时 git worktree 副本的全量运行中为绿；
+  全量 2206 条 / fail 0 / skip 3；硬门 32 项 exit 0）。
+- **建议归属**：独立任务（先定判据，再做成检查，已完成）。
 
 ### DF-068 [fixed] `doctor` 报出「watcher 没有在工作」，同一屏的总结却说「前提齐了，可以跑 scan」，退出码 0
 

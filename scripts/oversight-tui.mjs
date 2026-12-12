@@ -1585,7 +1585,7 @@ export class App {
     try {
       const dir = defaultStateDir(env);
       const { state } = loadState(dir, { nowMs: this.now() });
-      this.health = await healthCheck(state, { nowMs: this.now() });
+      this.health = await healthCheck(state, { nowMs: this.now(), stateDir: dir });
       this.inbox = buildInbox(state, {
         nowMs: this.now(),
         live: this.data?.live ?? [],
@@ -2205,7 +2205,7 @@ export async function main({
     try {
       const dir = defaultStateDir(env && env);
       const { state } = loadState(dir, { nowMs: plainOpts.nowMs });
-      plainOpts.health = await healthCheck(state, { nowMs: plainOpts.nowMs });
+      plainOpts.health = await healthCheck(state, { nowMs: plainOpts.nowMs, stateDir: dir });
       plainOpts.inbox = buildInbox(state, { nowMs: plainOpts.nowMs, live: data.live || [] });
     } catch {
       plainOpts.health = null;

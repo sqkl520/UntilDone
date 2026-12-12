@@ -210,6 +210,13 @@ export const CHECK_DOMAINS = Object.freeze({
   docConstants: 'universal',
   researchIndex: 'universal',
   capabilities: 'product',
+  // `scriptReachability` 的判据是「每个生产脚本都要在**本仓的**入口文本（README /
+  // CAPABILITIES / GUIDE / SKILL / 角色定义）里被引用，或被其他脚本 import」——
+  // 入口清单与 CLI_SCRIPTS 名单都是本产品的形状。别人的项目里脚本可能由 cron /
+  // CI / 项目自己的文档调用，不在这张清单里是常态；放 universal 会让它每次跑门
+  // 都把「你的脚本没写进我们的文档」当红报出来，正是 DF-051 的教训
+  // （2026-12-13 集成期按红队复核改域位）。
+  scriptReachability: 'product',
   // `claimedNumbers` 核的是「本仓库 README / 台账里的论据数字」（DF-109）：
   // `CLAIMS` 声明的是**本仓的**文档句子（「共 N 条 finding」「8 个 jsonl」），
   // 取数口径绑着本仓的 `tasks/runs/stop-hook/` 与 `tasks/dev-findings.md`。

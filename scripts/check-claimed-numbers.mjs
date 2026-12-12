@@ -35,8 +35,9 @@
  *
  * ## 没覆盖什么（如实记）
  *
- * 覆盖 8 个量：stop-hook 台账、finding 计数、测试文件数、生产脚本数、角色定义数、
- * 规格份数（docs/spec/）、ADR 份数（docs/adr/）、结构硬门检查条数（CHECK_NAMES）。
+ * 覆盖 9 个量：stop-hook 台账、finding 计数、测试文件数、生产脚本数、角色定义数、
+ * 规格份数（docs/spec/）、ADR 份数（docs/adr/）、结构硬门检查条数（CHECK_NAMES）、
+ * 8 项前提事实（overwatch.mjs 的 PLAN 数组长度）。
  * README 里其它数字**有意不绑**：
  *
  *   · 「N 条回归测试」—— 已有 `checkTestCount` 专项对账（它数的是真实注册，
@@ -54,6 +55,7 @@
 
 import { readFileSync, readdirSync, existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { CHECK_NAMES } from './check-config.mjs';
 
 /** 台账标题里的合法状态。与 `check-structure.mjs` 的 `checkLedger()` 同一枚举。 */
@@ -204,6 +206,19 @@ const QUANTITIES = {
   gateChecks: {
     compute: () => CHECK_NAMES.length,
     missing: 'check-config.mjs 不在盘上，CHECK_NAMES 读不出来 —— 判不了',
+  },
+  // 8 项前提事实（PLAN 数组长度）。来源是**传入 root 下**的 `scripts/overwatch.mjs`
+  // 导出的 `PLAN` 常量数组。必须按 root 取数（而不是 import 本模块旁边的文件）：
+  // scanClaimedNumbers 会被对临时副本跑（dispatch-coverage / gate-claimed 的夹具），
+  // 副本自己的 PLAN 才是它该核对的对象；import 模块旁的版本会让副本永远读本仓的 8。
+  planPremises: {
+    compute: async (root) => {
+      const p = join(root, 'scripts', 'overwatch.mjs');
+      if (!existsSync(p)) return null;
+      const mod = await import(pathToFileURL(p).href);
+      return Array.isArray(mod.PLAN) ? mod.PLAN.length : null;
+    },
+    missing: 'scripts/overwatch.mjs 不在盘上或 PLAN 导出读不出来 —— 判不了',
   },
 };
 
@@ -474,6 +489,70 @@ export const CLAIMS = Object.freeze([
     re: /structural gate: (\d+) checks, green only/g,
     groups: ['gateChecks'],
   },
+
+  // ── 8 项前提事实（planPremises）─────────────────────────────────────────
+  // 数据源为传入 root 的 overwatch.mjs 中 `PLAN` 常量数组的长度（固定 8 项）。
+  // 覆盖面（2026-12-12 验收抓补：只绑「N 项前提事实」时，README L88 的
+  // 「查 8 项前提 ·」改成 7 不产生任何违规 —— 同一句事实的同义形状也要绑）：
+  //   README      L66「N 项前提事实」/ L88「查 N 项前提 ·」/ L498「N 项前提自检」
+  //   README-EN   L69「N prerequisite facts」/ L92「· N prerequisites ·」/ L380「N-prerequisite self-check」
+  //   CAPABILITIES L17「N 项前提事实」  GUIDE L44「N 项前提事实」
+  {
+    id: 'plan-eight-items-readme',
+    file: 'README.md',
+    quantity: 'planPremises',
+    re: /(\d+) 项前提事实/g,
+    groups: ['planPremises'],
+  },
+  {
+    id: 'plan-eight-items-readme-query',
+    file: 'README.md',
+    quantity: 'planPremises',
+    re: /查 (\d+) 项前提 ·/g,
+    groups: ['planPremises'],
+  },
+  {
+    id: 'plan-eight-items-readme-selfcheck',
+    file: 'README.md',
+    quantity: 'planPremises',
+    re: /(\d+) 项前提自检/g,
+    groups: ['planPremises'],
+  },
+  {
+    id: 'plan-eight-items-readme-en',
+    file: 'README-EN.md',
+    quantity: 'planPremises',
+    re: /(\d+) prerequisite facts/g,
+    groups: ['planPremises'],
+  },
+  {
+    id: 'plan-eight-items-readme-en-query',
+    file: 'README-EN.md',
+    quantity: 'planPremises',
+    re: /· (\d+) prerequisites ·/g,
+    groups: ['planPremises'],
+  },
+  {
+    id: 'plan-eight-items-readme-en-selfcheck',
+    file: 'README-EN.md',
+    quantity: 'planPremises',
+    re: /(\d+)-prerequisite self-check/g,
+    groups: ['planPremises'],
+  },
+  {
+    id: 'plan-eight-items-capabilities',
+    file: 'docs/CAPABILITIES.md',
+    quantity: 'planPremises',
+    re: /(\d+) 项前提事实/g,
+    groups: ['planPremises'],
+  },
+  {
+    id: 'plan-eight-items-guide',
+    file: 'docs/GUIDE.md',
+    quantity: 'planPremises',
+    re: /(\d+) 项前提事实/g,
+    groups: ['planPremises'],
+  },
 ]);
 
 /** 带 `g` 标志的正则副本（`matchAll` 要求；调用方写的正则不带 `g` 也不会静默失效）。 */
@@ -483,24 +562,24 @@ const withGlobal = (re) => (re.flags.includes('g') ? re : new RegExp(re.source, 
  * 把声明、取数与比对跑一遍。纯读盘、不写盘。
  *
  * @param {string} root 仓库根（绝对路径）
- * @returns {{
+ * @returns {Promise<{
  *   failures: {id:string, file:string, line:number, field:string, claimed:number, actual:number}[],
  *   unavailable: {id:string, why:string}[],
  *   misses: {id:string, why:string}[],
- * }} `failures` = 数字对不上（红）；`unavailable` = 数据源不在盘上（本轮没跑）；
+ * }>} `failures` = 数字对不上（红）；`unavailable` = 数据源不在盘上（本轮没跑）；
  *    `misses` = 声明在文件里匹配不到（措辞变了，判据失去输入 —— 提示，不阻塞）。
  */
-export function scanClaimedNumbers(root) {
+export async function scanClaimedNumbers(root) {
   const failures = [];
   const unavailable = [];
   const misses = [];
   const cache = new Map();
 
-  const statsOf = (quantity) => {
+  const statsOf = async (quantity) => {
     if (!cache.has(quantity)) {
       const q = QUANTITIES[quantity];
       let v;
-      try { v = q.compute(root); } catch (e) { v = { __error: String((e && e.message) || e) }; }
+      try { v = await q.compute(root); } catch (e) { v = { __error: String((e && e.message) || e) }; }
       cache.set(quantity, v);
     }
     return cache.get(quantity);
@@ -517,7 +596,7 @@ export function scanClaimedNumbers(root) {
       unavailable.push({ id: claim.id, why: `${claim.file} 读不出来（${(e && e.message) || e}）` });
       continue;
     }
-    const stats = statsOf(claim.quantity);
+    const stats = await statsOf(claim.quantity);
     // `null` = 数据源不在盘上（判不了）；`0` 是合法值（目录在、里面没有匹配的文件）。
     if (stats === null || stats === undefined) {
       unavailable.push({ id: claim.id, why: QUANTITIES[claim.quantity].missing });
