@@ -9,7 +9,7 @@
  * 退出码：0 = 全部通过；1 = 有违规。
  */
 
-import { readFileSync, readdirSync, existsSync, statSync } from 'node:fs';
+import { readFileSync, readdirSync, existsSync, statSync, realpathSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { join, relative, extname, basename, dirname, resolve } from 'node:path';
 
@@ -125,6 +125,90 @@ function discoverSkillFiles() {
     walk(root);
   }
   return result;
+}
+
+/** 自声明「我承担调度入口职责」的标记行（逐行 trim 后**字符串全等**比较）。
+ *
+ *  形态与 `@gate-test-fixture` 同风格：显式、可 grep、写在文件里就看得见。
+ *  刻意不用正则从模板字符串拼装 —— 反斜杠转义会静默失配（M1 规划期实测过一次）。 */
+const DISPATCH_ROLE_LINE = '<!-- untildone:dispatch-role -->';
+
+/** 参与**调度接线**判据（asked.mjs / validate-run.mjs / --health / --inbox /
+ *  compose-agent-prompt / --context-from）的 SKILL 文件。
+ *
+ *  判据只对「调度入口」成立：`CFG.skillPath`（`.untildone/checks.json` 里的
+ *  `skillPath`，本仓 = `.claude/skills/oversight/SKILL.md`），或任意一行 trim 后
+ *  等于 `DISPATCH_ROLE_LINE` 的显式自声明。
+ *
+ *  一个只做局部修复、不承担调度的第二技能不该被迫长成 oversight 的样子 ——
+ *  M1 实测：良性第二技能被无条件套用 6 条 wiring 判据、全数误红。
+ *  注意：`checkDocCommands` 等**不**收窄，仍扫描全部 SKILL.md（DF-061 的本体）。
+ *
+ *  ## 调度入口按**物理路径**并入，不靠 relOf 字符串全等（M1 残余缺口，2026-12-13）
+ *
+ *  `join(ROOT, CFG.skillPath)` 必须作为种子进入扫描集合。只做
+ *  `relOf(abs) === CFG.skillPath` 会在两种情形下把调度入口整个排除、静默放行：
+ *    · Windows 大小写不敏感：配置写 `Oversight`、磁盘是 `oversight` 时
+ *      join(ROOT, skillPath) 读得到真文件，但 discoverSkillFiles() 返回的磁盘名
+ *      与配置字符串不等 —— 判据一条都不跑；
+ *    · skillPath 位于 `.claude/skills/` 之外：discoverSkillFiles() 根本扫不到它。
+ *  两种都是批判路 2026-12-13 实测过的门变绿形态（同场景 8de25bb 门红）。
+ *  去重按 realpath：Windows 上种子与发现到的文件是同一物理文件的两个名字，
+ *  不能让同一份文件被扫两遍（6 条违规会变 12 条）。
+ *
+ *  配置的大小写与磁盘不一致且文件系统**大小写敏感**（Linux CI）时 join 读不到
+ *  种子 —— 此时按 relOf 大小写不敏感回退匹配发现的 SKILL，同样不放行。
+ *  失效方向必须始终是「多查」，不是「静默通过」。
+ *
+ *  roster 目录另见函数体内注释：自声明 dispatch 的 roster 技能必须并入，
+ *  否则整个绕过 wiring 判据（2026-12-14 红队实锤）。 */
+function dispatchSkillFiles() {
+  const files = discoverSkillFiles();
+  // ## roster 目录盲区（2026-12-14，红队实锤）
+  //
+  // `discoverSkillFiles()` 按原意排除 `roster/`（候选/草稿技能不参与结构校验）。
+  // 但一个**自声明 `DISPATCH_ROLE_LINE`** 的 roster 技能显式要求受 wiring 判据 ——
+  // 只靠 discoverSkillFiles() 会让它整个绕过 6 条 wiring 判据、静默放行。
+  // 红队实测：`.claude/skills/roster/wrapper/SKILL.md` 写标记行、缺 asked.mjs，
+  // 门 exit 0（本修法前）。
+  //
+  // 修法选 (a)：只把 roster 下**含标记行**的 SKILL 并入调度判据。非 dispatch 的
+  // roster 技能仍不受 wiring 判据（下方 filter 只认 DISPATCH_ROLE_LINE 或种子）；
+  // `checkDocCommands` 的 roster 排除保持不变（它守的是「文档命令可执行」，
+  // 与「谁承担调度」是两件事）。
+  // 本 walk 内联在 dispatchSkillFiles 里：gate-probe 的「有牙」用例按函数边界
+  // 整体替换该函数来撤回修法，抽成独立辅助函数会让撤回只撤一半。
+  const rosterRoot = join(ROOT, '.claude', 'skills', 'roster');
+  if (existsSync(rosterRoot)) {
+    const walkRoster = (dir) => {
+      for (const e of readdirSync(dir, { withFileTypes: true })) {
+        const full = join(dir, e.name);
+        if (e.isDirectory()) {
+          // 与 discoverSkillFiles 同一排除表：依赖目录/构建产物里的 SKILL 不是技能。
+          if (e.name === 'node_modules' || e.name === 'dist') continue;
+          walkRoster(full);
+        } else if (e.name === 'SKILL.md') {
+          files.push(full);
+        }
+      }
+    };
+    walkRoster(rosterRoot);
+  }
+  const canonical = (p) => {
+    try { return realpathSync.native(p).replace(/\\/g, '/'); } catch { return resolve(p).replace(/\\/g, '/'); }
+  };
+  const seed = join(ROOT, CFG.skillPath);
+  const seedExists = existsSync(seed);
+  const seedKey = canonical(seed);
+  if (seedExists && !files.some((abs) => canonical(abs) === seedKey)) files.push(seed);
+  const wantedLower = CFG.skillPath.toLowerCase();
+  return files.filter((abs) => {
+    if (seedExists && canonical(abs) === seedKey) return true;
+    if (!seedExists && relOf(abs).toLowerCase() === wantedLower) return true;
+    let t = '';
+    try { t = readFileSync(abs, 'utf8'); } catch { return false; }
+    return t.split('\n').some((line) => line.trim() === DISPATCH_ROLE_LINE);
+  });
 }
 
 /** 绝对路径 → 仓库相对路径（统一用 `/`：Windows 上跑门时输出的文件名与断言
@@ -310,6 +394,16 @@ function compileGitignoreRule(rule) {
   }
   const re = globSegToRe(r);
   if (dirOnly) {
+    // 目录规则的 git 语义（F3，2026-12-13）：
+    //   · 非锚定且不含 `/` 的规则（`dist/`）命中**任意层**的同名目录 ——
+    //     dist、dist/x、a/dist、a/b/dist/x 都命中（git check-ignore 实测如此）；
+    //   · 锚定的（`/dist/`）只命中根层；
+    //   · 含 `/` 的非锚定规则（`foo/bar/`）在根 .gitignore 里同样相对根匹配。
+    // 实现刻意内联在 compileGitignoreRule 里：`loadGitignoreRules` 抽取器按函数名
+    // 抓取这两个函数，新增未登记的辅助函数会让测试侧静默抽不到。
+    if (!anchored && !r.includes('/')) {
+      return { negate, dirOnly, test: (p) => p.split('/').some((seg) => re.test(seg)) };
+    }
     return { negate, dirOnly, test: (p) => p === r || p.startsWith(r + '/') };
   }
   // 无尾 / 的普通规则：命中路径本身；若规则不含 /，git 语义还会命中**任意层**的
@@ -3150,8 +3244,9 @@ function checkLauncherPlacement() {
  *  调度侧用 `--inbox` 读同一份。这条检查保证**接口不会再次悄悄断掉**——
  *  文档写了但没人调用，和没写是一样的。 */
 function checkInboxWiring() {
-  // 扫描所有 SKILL.md 文件（DF-061）
-  const skillFiles = discoverSkillFiles();
+  // 扫描**调度入口**（CFG.skillPath ∪ 显式自声明 dispatch 角色的 SKILL，M1）。
+  // 不是全部 SKILL：局部技能不该被套调度入口的判据（见 dispatchSkillFiles 注释）。
+  const skillFiles = dispatchSkillFiles();
   for (const skillPath of skillFiles) {
     const relPath = relOf(skillPath);
     if (existsSync(skillPath)) {
@@ -3220,8 +3315,9 @@ function checkInboxWiring() {
  *  而 Gate 判断「有没有写进示例」对「参数存不存在」没有增量信息——
  *  `checkCapabilities()` 已经在守「文档里的参数必须被脚本支持」。 */
 function checkPromptWiring() {
-  // 扫描所有 SKILL.md 文件（DF-061）
-  const skillFiles = discoverSkillFiles();
+  // 扫描**调度入口**（CFG.skillPath ∪ 显式自声明 dispatch 角色的 SKILL，M1）。
+  // 同 checkInboxWiring：判据只对承担调度的技能成立。
+  const skillFiles = dispatchSkillFiles();
   for (const skillPath of skillFiles) {
     const relPath = relOf(skillPath);
     if (existsSync(skillPath)) {
@@ -3810,15 +3906,44 @@ function checkDocCommands() {
  *  **不查散文里的数字**（「上限 100」）：那种句子要判断它指的是哪个常量，
  *  语义歧义导致的误报会让人把整道门关掉，得不偿失。 */
 function checkDocConstants() {
-  const consts = new Map();
   const dir = SCRIPTS_DIR;
   if (!requirePath(dir, SCRIPTS_REL)) return;
-  for (const f of readdirSync(dir).filter((x) => x.endsWith('.mjs') && !x.endsWith('.test.mjs'))) {
+  // ## 收表口径（F1，2026-12-13）
+  //
+  // 旧版按「`= 数字前缀`」收表，会在两个方向上误判：
+  //   · 表达式被截断成前缀数字（`DAY = 24 * HOUR` 记成 24）—— 活文档写真实值
+  //     `DAY = 86400000` 反而红；
+  //   · 小数被截断（`0.2` 记成 0）—— 文档写 `0.2` 也红；写假值反而可能绿。
+  // 这两类声明本来就无法与文档里的字面量核对，所以**只收**「右侧是纯整数数字
+  // 面量，且其后只剩 `;` / 注释 / 行尾」的 const；表达式（含 `1 << 20`、十六进制）
+  // 与小数一律跳过。同名键在多个文件出现：只要有一条声明非纯字面量，或各条
+  // 字面量值不同，整键跳过 —— 后者是「跨文件重名各指一物」，取谁都是猜。
+  const DECL_RE = /^(export\s+)?const\s+([A-Z_][A-Z0-9_]{2,})\s*=\s*(.*)$/gm;
+  const LITERAL_RE = /^(\d[\d_]*)(\s*;\s*(?:\/\/[^\n]*)?|\s*(?:\/\/[^\n]*)?)$/;
+  const decls = new Map(); // key -> [{ value: number|null, file }]
+  // F2：点开头的文件是瞬态副本（`.tmp-neg-*` 等），与其余六处同口径跳过。
+  for (const f of readdirSync(dir).filter((x) => x.endsWith('.mjs') && !x.endsWith('.test.mjs') && !x.startsWith('.'))) {
     let t = '';
     try { t = readFileSync(join(dir, f), 'utf8'); } catch { continue; }
-    for (const m of t.matchAll(/^(export\s+)?const\s+([A-Z_][A-Z0-9_]{2,})\s*=\s*(\d[\d_]*)/gm)) {
-      consts.set(m[2], { value: Number(m[3].replace(/_/g, '')), file: f });
+    for (const m of t.matchAll(DECL_RE)) {
+      const lit = LITERAL_RE.exec(m[3]);
+      if (!decls.has(m[2])) decls.set(m[2], []);
+      decls.get(m[2]).push({ value: lit ? Number(lit[1].replace(/_/g, '')) : null, file: f });
     }
+  }
+  const consts = new Map();
+  // 跳过原因记在键上，只在活文档提到它时打成 warn（见下方）。
+  const skippedKeys = new Set();
+  for (const [key, list] of decls) {
+    if (list.some((d) => d.value === null)) {
+      skippedKeys.add(key);
+      continue;
+    }
+    if (new Set(list.map((d) => d.value)).size > 1) {
+      skippedKeys.add(key);
+      continue;
+    }
+    consts.set(key, { value: list[0].value, file: list[0].file });
   }
   if (!consts.size) return;
 
@@ -3832,7 +3957,16 @@ function checkDocConstants() {
     text.split('\n').forEach((line, i) => {
       for (const m of line.matchAll(/`([A-Z][A-Z0-9_]{2,}) = (\d[\d_]*)`/g)) {
         const c = consts.get(m[1]);
-        if (!c) continue;
+        if (!c) {
+          // 「已知源键但被跳过」要可见：否则读者不知道为什么写了一个假值也不红。
+          // 只对活文档里出现的键打一条 warn（不阻塞）—— 不做全局跳过汇总，
+          // 那会把几百个非字面量声明变成每次跑门的常量噪音。
+          if (skippedKeys.has(m[1])) {
+            warn(relPath, `第 ${i + 1} 行写 ${m[1]} = ${m[2]} —— 源码声明属`
+              + '表达式/小数/跨文件歧义，本条不判');
+          }
+          continue;
+        }
         const claimed = Number(m[2].replace(/_/g, ''));
         if (claimed !== c.value) {
           fail(relPath, `第 ${i + 1} 行写 ${m[1]} = ${claimed}，`
@@ -3881,7 +4015,8 @@ function checkResearchIndex() {
  *     CAPABILITIES.md、GUIDE.md、所有 .claude/skills/ 目录下 SKILL.md、所有 .claude/agents/*.md），
  *     提取 scripts/xxx.mjs 形状的引用（按 basename 匹配）。
  *   - 构建"生产脚本集合"：scripts/*.mjs 排除 .test.mjs、CLI_SCRIPTS、以 .tmp-neg- 开头的瞬态文件。
- *   - 构建"被 import 的内部模块集合"：遍历生产脚本的 import 语句，收集相对路径导入的模块名（from-dot-slash 模式）。
+ *   - 构建"被 import 的内部模块集合"：遍历生产脚本的 import 语句，收集相对路径导入的模块名
+ *     （静态 from 相对路径与动态 import 相对路径两种形态）。
  *   - **真孤儿判定**：生产脚本属于"未在入口文本出现"且不属于"被 import 的内部模块"。
  *
  * 豁免列表：SCRIPT_REACHABILITY_EXEMPT 常量（Set），预置已知真孤儿，便于逐个清理而不阻塞门。
@@ -3979,15 +4114,27 @@ function checkScriptReachability() {
 
   // 4. 收集被 import 的内部模块（扫描所有 .mjs 文件，不仅仅是生产脚本），
   //    同时识别测试夹具的自声明（`// @gate-test-fixture`，见函数头注释）。
+  //
+  //    静态 from 相对路径之外还要认动态 import 相对路径（F4，2026-12-13）：
+  //    本仓 watch.mjs 就是这么加载 notify.mjs 的 —— 只认静态形态时，一个
+  //    「只被动态 import、不在入口文本出现」的模块会被误判成真孤儿。
+  //    与静态正则同一口径：不区分字符串 / 注释里的文本（既有判据如此，接受）。
   const importedModules = new Set();
   const fixtureFiles = new Set();
   const importRe = /from\s+['"]\.\/([A-Za-z0-9_.-]+)\.mjs['"]/g;
+  // 注意：本注释与其上注释**不得出现 import( 加引号的字面形态** ——
+  // build-payload 的依赖收集器按文本正则解析闭包，会把注释里的示例
+  // 当成真依赖去解析，导致载荷生成 problems 非空（集成实测红）。
+  const dynamicImportRe = /import\s*\(\s*['"]\.\/([A-Za-z0-9_.-]+)\.mjs['"]\s*\)/g;
   const allScripts = readdirSync(dir).filter(f => f.endsWith('.mjs') && !f.endsWith('.test.mjs') && !f.startsWith('.'));
   for (const script of allScripts) {
     try {
       const src = readFileSync(join(dir, script), 'utf8');
       if (GATE_FIXTURE_MARK.test(src)) fixtureFiles.add(script);
       for (const m of src.matchAll(importRe)) {
+        importedModules.add(m[1] + '.mjs');
+      }
+      for (const m of src.matchAll(dynamicImportRe)) {
         importedModules.add(m[1] + '.mjs');
       }
     } catch { /* ignore */ }

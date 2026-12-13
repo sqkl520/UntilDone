@@ -4296,3 +4296,299 @@ test('DF-054 · healthCheck 透传 lastCrash（崩溃现场在 --health 输出�
   assert.deepEqual(r.lastCrash, [crash], 'lastCrash 没有透传 —— 崩溃现场在 --health 里不可见');
   assert.equal(r.notificationSent, undefined, 'healthCheck 是只读判据，不该承担通知（通知在崩溃兜底与输出层）');
 });
+
+// ── DF-125：suppressionLog / lastCrash 元素级校验（2026-12-13 补的真实负向用例）──
+//
+// 现场（M2）：state.json 写入 `suppressionLog: [null]` → runTick 的回访循环对
+// `entry.revisit` 解引用抛 `TypeError: Cannot read properties of null (reading 'revisit')`，
+// 而抛点在终态 `saveState` **之前** —— 坏条目原样驻留 state.json，
+// `startWatch` 的 per-tick catch 把它吞成 tick-failed，于是每一轮都死在同一个地方，
+// 直到人工修文件。正是 DF-054 注释里警告的「死在 tick 里」死法。
+//
+// 下面钉三处：loadState 的元素过滤（主修）、回访循环守卫（防御纵深）、
+// observationStats 的同类守卫。把 loadState 的元素过滤撤回，第一条必须红。
+
+test('DF-125 · state.json 的 suppressionLog 含 null → runTick 不抛、坏条目被清理、state.json 被重写', async () => {
+  const dir = tmp();
+  const claude = tmp();
+  try {
+    const now = Date.now();
+    mkdirSync(join(claude, 'sessions'), { recursive: true });
+    mkdirSync(join(claude, 'projects'), { recursive: true });
+    writeFileSync(join(claude, 'sessions', 'w1.json'), JSON.stringify({
+      sessionId: 'sess-still', status: 'waiting', waitingFor: 'input needed',
+      statusUpdatedAt: now, cwd: '/tmp/proj',
+    }));
+    mkdirSync(dir, { recursive: true });
+    // 直接写盘，模拟外来 state.json：数组里混进 null（手改 / 旧版本 / 写了一半）。
+    const seeded = emptyState();
+    seeded.suppressionLog = [
+      null,
+      { candidateId: 'sess-still|STOPPED|r1', at: new Date(now - 10 * MIN).toISOString(), why: 'unclassifiable-too-recent', sessionId: 'sess-still', state: 'STOPPED', kind: 'UNCLASSIFIABLE' },
+    ];
+    writeFileSync(join(dir, 'state.json'), JSON.stringify(seeded));
+
+    // 修前：这一行抛 TypeError（reading 'revisit'），测试直接失败。
+    await runTick({
+      dir, claudeDir: claude, nowMs: now, notifier: async () => {},
+      logger: { info: () => {}, warn: () => {}, error: () => {} },
+      scan: async () => ({ sessions: [], elapsedMs: 1, exitCode: 0 }),
+    });
+
+    const saved = JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8'));
+    assert.equal(saved.suppressionLog.length, 1,
+      `坏条目没有被清理：${JSON.stringify(saved.suppressionLog)}`);
+    assert.equal(saved.suppressionLog[0].sessionId, 'sess-still');
+    assert.ok(saved.suppressionLog[0].revisit, '有效条目没有回访 —— 坏条目不许连坐正常回访');
+    assert.equal(saved.suppressionLog[0].revisit.stillWaiting, true);
+    // 终态 saveState 生效的证据：它会先删掉 tickStartedAt（DF-106）；
+    // 若 tick 死在回访循环，文件还是 tick 开头那份，tickStartedAt 还在。
+    assert.equal(saved.tickStartedAt, undefined,
+      '终态 saveState 没有执行 —— state.json 仍是「tick 开头」那份坏文件');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(claude, { recursive: true, force: true });
+    rmSync(witnessPath(dir), { force: true });
+  }
+});
+
+test('DF-125 · state.json 的 lastCrash 含 null → loadState 置空、runTick 后 state.json 的 lastCrash 为 []', async () => {
+  const dir = tmp();
+  const claude = tmp();
+  try {
+    mkdirSync(join(claude, 'sessions'), { recursive: true });
+    mkdirSync(join(claude, 'projects'), { recursive: true });
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'state.json'), JSON.stringify({ ...emptyState(), lastCrash: [null] }));
+    const before = loadState(dir, { nowMs: Date.now() }).state;
+    assert.deepEqual(before.lastCrash, [], 'loadState 没有过滤 lastCrash 里的 null 元素');
+    await runTick({
+      dir, claudeDir: claude, nowMs: Date.now(), notifier: async () => {},
+      logger: { info: () => {}, warn: () => {}, error: () => {} },
+      scan: async () => ({ sessions: [], elapsedMs: 1, exitCode: 0 }),
+    });
+    const saved = JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8'));
+    assert.deepEqual(saved.lastCrash, [], 'state.json 里的 lastCrash 仍带坏条目');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(claude, { recursive: true, force: true });
+    rmSync(witnessPath(dir), { force: true });
+  }
+});
+
+test('DF-125 · observationStats 对 suppressionLog 里的 null / 非对象元素不抛、计数只算对象条目', () => {
+  const dir = tmp();
+  try {
+    // observationStats 在无行时提前返回，指标保持 null —— 先写一行观察记录。
+    writeFileSync(join(dir, 'observations.jsonl'), JSON.stringify({
+      ts: new Date().toISOString(), sessionId: 's', state: 'STOPPED', kind: 'UNCLASSIFIABLE', idleSec: 10, notified: false,
+    }) + '\n');
+    // 绕过 loadState 直接写盘 —— observationStats 自己 JSON.parse，看的正是这种文件。
+    saveState(dir, {
+      ...emptyState(),
+      suppressionLog: [
+        null,
+        { candidateId: 'a', at: new Date().toISOString(), why: 'unclassifiable-too-recent', sessionId: 's1', state: 'STOPPED', kind: 'UNCLASSIFIABLE', revisit: { at: new Date().toISOString(), stillWaiting: true, state: 'WAITING' } },
+        'garbage',
+      ],
+    });
+    // 修前：null 的 entry.revisit 抛 TypeError，被外层 catch 吞掉，指标静默归零。
+    const st = observationStats(dir);
+    assert.equal(st.suppressionTotal, 1, 'suppressionTotal 必须只计对象条目');
+    assert.equal(st.suppressionRevisited, 1);
+    assert.equal(st.suppressionErrorRate, 1);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ── DF-125 同类：budget 的元素/值形状（2026-12-14 补的真实负向用例）──
+//
+// 现场（M2）：state.json 写 `{"budget":{"perSession":{"sess-1":"garbage"}}}` 或
+// `{"budget":{"askedLog":"garbage"}}` → `canNotify` 的 `within()` 直接对值调
+// `.filter`，抛 `list.filter is not a function`；抛点在终态 `saveState` 之前，
+// 坏值原样驻留 state.json，于是每一轮 tick 都死在同一个地方（DF-125 的永久失败
+// 形态，不是崩一次）。`loadState` 原先只验了 `perSession` 是对象，没验各值；
+// `askedLog` 则完全没进校验。下面两条把 loadState 的清洗与 runTick 的存活一起钉住：
+// 撤回 loadState 校验，第一条断言即红（且 runTick 抛）。
+
+test('DF-125 · state.json 的 budget.perSession 值是字符串 → runTick 不抛、坏键被清理、state.json 被重写', async () => {
+  const dir = tmp();
+  const claude = tmp();
+  try {
+    const now = Date.now();
+    mkdirSync(join(claude, 'sessions'), { recursive: true });
+    mkdirSync(join(claude, 'projects'), { recursive: true });
+    // 真等待会话：让候选真的流到 canNotify 的 within()，复现红队实测的抛点。
+    writeFileSync(join(claude, 'sessions', 'w1.json'), JSON.stringify({
+      sessionId: 'sess-1', status: 'waiting', waitingFor: 'input needed',
+      statusUpdatedAt: now, cwd: '/tmp/proj',
+    }));
+    mkdirSync(dir, { recursive: true });
+    const seeded = emptyState();
+    seeded.budget.perSession = { 'sess-1': 'garbage' };
+    writeFileSync(join(dir, 'state.json'), JSON.stringify(seeded));
+
+    // loadState 必须先剔除坏键 —— 撤回这条清洗，本断言直接红。
+    const before = loadState(dir, { nowMs: now }).state;
+    assert.equal('sess-1' in before.budget.perSession, false,
+      `loadState 没有剔除 perSession 里的非数组值：${JSON.stringify(before.budget.perSession)}`);
+
+    // 修前：canNotify 的 within() 对 'garbage' 调 .filter → 抛
+    // 'list.filter is not a function'，抛点在 saveState 之前 → 永久失败。
+    await runTick({
+      dir, claudeDir: claude, nowMs: now, notifier: async () => {},
+      logger: { info: () => {}, warn: () => {}, error: () => {} },
+      scan: async () => ({ sessions: [], elapsedMs: 1, exitCode: 0 }),
+    });
+
+    const saved = JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8'));
+    assert.ok(Array.isArray(saved.budget.perSession['sess-1']),
+      `state.json 的 perSession['sess-1'] 不是数组：${JSON.stringify(saved.budget.perSession)}`);
+    // 终态 saveState 生效的证据（DF-106）：死在 tick 里时 tickStartedAt 会驻留。
+    assert.equal(saved.tickStartedAt, undefined,
+      '终态 saveState 没有执行 —— state.json 仍是「tick 开头」那份坏文件');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(claude, { recursive: true, force: true });
+    rmSync(witnessPath(dir), { force: true });
+  }
+});
+
+test('DF-125 · state.json 的 budget.askedLog 是字符串 → runTick 不抛、坏值置空、state.json 被重写', async () => {
+  const dir = tmp();
+  const claude = tmp();
+  try {
+    const now = Date.now();
+    mkdirSync(join(claude, 'sessions'), { recursive: true });
+    mkdirSync(join(claude, 'projects'), { recursive: true });
+    writeFileSync(join(claude, 'sessions', 'w1.json'), JSON.stringify({
+      sessionId: 'sess-1', status: 'waiting', waitingFor: 'input needed',
+      statusUpdatedAt: now, cwd: '/tmp/proj',
+    }));
+    mkdirSync(dir, { recursive: true });
+    const seeded = emptyState();
+    seeded.budget.askedLog = 'garbage';
+    writeFileSync(join(dir, 'state.json'), JSON.stringify(seeded));
+
+    // loadState 必须把非数组 askedLog 置空 —— 撤回这条清洗，本断言直接红。
+    const before = loadState(dir, { nowMs: now }).state;
+    assert.deepEqual(before.budget.askedLog, [],
+      `loadState 没有把非数组 askedLog 置空：${JSON.stringify(before.budget.askedLog)}`);
+
+    // 修前：canNotify 无条件先算 askedLog（与 kind 无关），'garbage' 上 .filter 抛。
+    await runTick({
+      dir, claudeDir: claude, nowMs: now, notifier: async () => {},
+      logger: { info: () => {}, warn: () => {}, error: () => {} },
+      scan: async () => ({ sessions: [], elapsedMs: 1, exitCode: 0 }),
+    });
+
+    const saved = JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8'));
+    assert.deepEqual(saved.budget.askedLog, [],
+      `state.json 的 askedLog 仍是坏值：${JSON.stringify(saved.budget.askedLog)}`);
+    assert.equal(saved.tickStartedAt, undefined,
+      '终态 saveState 没有执行 —— state.json 仍是「tick 开头」那份坏文件');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(claude, { recursive: true, force: true });
+    rmSync(witnessPath(dir), { force: true });
+  }
+});
+
+test('DF-125 · canNotify / recordSent 直传坏 budget 不抛（防御纵深：不依赖 loadState 已清洗）', () => {
+  const now = Date.now();
+  // 新状态必须有 askedLog 字段（与 sentLog / perSession 同位置）——
+  // 少了它，recordSent('ASKED') 每次都要走「不存在 → 临时补空数组」的分支，
+  // 而 state.json 的 budget 形状也就与文档对不上。
+  assert.deepEqual(emptyState().budget.askedLog, [],
+    'emptyState 的 budget 必须带 askedLog: []');
+  // 直传绕开 loadState —— 导出函数必须自己守住形状，否则测试/未来调用方
+  // 一个非数组值就换来 'list.filter is not a function'（DF-125 永久失败）。
+  const bad = () => ({ version: 1, notified: {}, muteUntil: null, budget: { sentLog: 'garbage', perSession: { s: 'garbage' }, askedLog: 'garbage' } });
+  assert.doesNotThrow(() => canNotify(bad(), 's', now, 'ASKED'));
+  assert.doesNotThrow(() => canNotify(bad(), 's', now, 'FAILED'));
+  assert.equal(canNotify(bad(), 's', now, 'FAILED').ok, true, '坏 budget 应当被当成空额度，而不是挡住通知');
+  const st = bad();
+  assert.doesNotThrow(() => recordSent(st, 's', now, 'ASKED'));
+  assert.ok(Array.isArray(st.budget.sentLog));
+  assert.ok(Array.isArray(st.budget.perSession.s));
+  assert.ok(Array.isArray(st.budget.askedLog));
+});
+
+// ── F5：--health 的 stateDir 接线端到端（2026-12-13 补）──
+//
+// 「判对了≠用上了」：healthCheck 的 state-lost 判定在 DF-054 已修对，但
+// `--health` 调用点漏传 `stateDir` 时**没有任何测试会红**（复评红队实测：
+// 从 watch.mjs 删掉 `stateDir: dir` 后 216 条 watch 测试全绿，而端到端
+// stateLost 从 true 变 false）。这条用真子进程钉住 CLI 接线本身。
+
+test('F5 接线 · --health 端到端：见证有保存但无 state.json → 退出码非 0 且输出「状态目录丢失（state-lost）」', () => {
+  const dir = tmp();
+  try {
+    // 见证文件显示 saves >= 1，但目录里没有 state.json —— 状态目录被清空的现场。
+    writeWitness(dir, { nowMs: Date.now() });
+    const w = readWitness(dir);
+    assert.ok(w && w.saves > 0, '见证没写成功 —— 夹具前提失效');
+    const r = spawnSync(process.execPath, [join(HERE, 'watch.mjs'), '--health'], {
+      encoding: 'utf8',
+      env: { ...process.env, OVERWATCH_STATE_DIR: dir },
+      timeout: 30_000,
+      windowsHide: true,
+    });
+    assert.notEqual(r.status, 0,
+      `--health 必须非零退出（实际 ${r.status}）\nstdout: ${(r.stdout || '').slice(0, 800)}\nstderr: ${(r.stderr || '').slice(0, 800)}`);
+    assert.match(r.stdout, /状态目录丢失（state-lost）/,
+      `--health 输出没有说 state-lost —— 调用点可能漏传了 stateDir：\n${(r.stdout || '').slice(0, 1200)}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(witnessPath(dir), { force: true });
+  }
+});
+
+// ── F6：回访探测提到循环外（2026-12-13）──
+//
+// 旧写法对每条到期记录各调一次 probeWaiting（500 条到期 × 33 个会话文件
+// 实测 3717ms/tick）。同一 tick 内 root / nowMs / projectsRoot 都是常量，
+// 探测结果必然相同 —— 提到循环外算一次。行为不变：每条到期记录仍有 revisit。
+
+test('F6 · 500 条到期抑制记录的 tick 正常完成，每条都有 revisit（探测复用后的行为冒烟）', async () => {
+  const dir = tmp();
+  const claude = tmp();
+  try {
+    const now = Date.now();
+    mkdirSync(join(claude, 'sessions'), { recursive: true });
+    mkdirSync(join(claude, 'projects'), { recursive: true });
+    // 33 个会话文件，模拟复评实测的规模。
+    for (let i = 0; i < 33; i++) {
+      writeFileSync(join(claude, 'sessions', `s${i}.json`), JSON.stringify({
+        sessionId: `sess-${i}`, status: i % 2 === 0 ? 'waiting' : 'running',
+        waitingFor: 'x', statusUpdatedAt: now, cwd: '/tmp/proj',
+      }));
+    }
+    const seeded = emptyState();
+    seeded.suppressionLog = Array.from({ length: 500 }, (_, i) => ({
+      candidateId: `sess-${i % 33}|STOPPED|r${i}`,
+      at: new Date(now - 10 * MIN).toISOString(),
+      why: 'unclassifiable-too-recent',
+      sessionId: `sess-${i % 33}`,
+      state: 'STOPPED',
+      kind: 'UNCLASSIFIABLE',
+    }));
+    saveState(dir, seeded);
+    const t0 = Date.now();
+    await runTick({
+      dir, claudeDir: claude, nowMs: now, notifier: async () => {},
+      logger: { info: () => {}, warn: () => {}, error: () => {} },
+      scan: async () => ({ sessions: [], elapsedMs: 1, exitCode: 0 }),
+    });
+    const elapsed = Date.now() - t0;
+    const saved = JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8'));
+    assert.equal(saved.suppressionLog.length, 500);
+    assert.equal(saved.suppressionLog.filter((e) => e && e.revisit).length, 500,
+      '不是每条到期记录都写了 revisit');
+    assert.equal(saved.suppressionLog[0].revisit.stillWaiting, true, '复用的探测结果必须仍然正确');
+    console.log(`[F6 smoke] 500 条到期 × 33 会话文件 tick 耗时 ${elapsed}ms`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(claude, { recursive: true, force: true });
+    rmSync(witnessPath(dir), { force: true });
+  }
+});

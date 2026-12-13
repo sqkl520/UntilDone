@@ -23,6 +23,133 @@
 
 ## [Unreleased]
 
+### 2026-12-14 PR #3 事后复评收口批：M1 调度接线判据收回、roster 盲区收口、M2 状态元素/budget 形状校验、F1-F6 加固，测试数 2206 → 2233
+
+PR #3 事后独立对抗复评（MERGE_BUT_FOLLOW_UP）的收口。两处必修（红队 + 锐评实锤）
+一次堵完，每条修法都附负向证据；实测数字来自临时 git worktree 副本里的
+`node --test scripts/`（真实仓工作树不提交、不跑全量当证据）。
+
+#### M1：wiring 判据收回到调度入口（DF-124）
+
+- `check-structure.mjs` 新增 `dispatchSkillFiles()`：`checkInboxWiring` /
+  `checkPromptWiring` 的扫描范围从 `discoverSkillFiles()` 的全部 SKILL 收回到
+  **调度入口**——`CFG.skillPath` 种子（按物理路径并入，realpath 去重）∪ 任意一行
+  trim 后严格等于 `<!-- untildone:dispatch-role -->` 的显式自声明。此前一个只做
+  局部修复的良性第二技能被 6 条 wiring 判据系统性误红。
+- `checkDocCommands`（DF-061 本体）**不**收窄，仍扫全部 SKILL——它守的是
+  「文档命令可执行」，与「谁承担调度」是两件事。
+- 负向：良性第二技能 → 0 条 wiring 点名它；同技能写坏命令 → `checkDocCommands`
+  仍红（扫描范围没跟着缩）；自声明 dispatch 的第二技能缺 wiring → 6 条逐条点名；
+  把两处改回 `discoverSkillFiles()` → 良性技能回红，恢复后回零。
+
+#### M1 残余：roster 目录盲区收口（DF-126）
+
+- `discoverSkillFiles()` 排除 `roster/`（候选/草稿技能不参与结构校验），但一个
+  **自声明 dispatch** 的 roster 技能被整个绕过 wiring 判据、门 exit 0（红队实锤）。
+- 修法选方向 (a)：`dispatchSkillFiles()` 函数体内**内联** `walkRoster`，遍历
+  `.claude/skills/roster/` 下所有 `SKILL.md`（排除 `node_modules` / `dist`），
+  把含标记行的 roster 技能并入候选集；原有 filter 仍只认种子或标记行，良性 roster
+  技能不进入。`checkDocCommands` 的 roster 排除保持不动。walk 内联在函数体内，
+  以便 gate-probe 的「有牙」用例按函数边界整段删除撤回。
+- 负向：roster 下自声明 dispatch 缺 asked.mjs → 6 条 wiring 违规点名它；roster 下
+  良性技能 → 0 条；删掉 roster 并入段 → 静默，恢复后回红 6 条。
+- **已知取舍（如实记）**：方向 (a) 后 `checkDocCommands` / `checkAgentReachability` /
+  `checkScriptReachability` 三处仍走 `discoverSkillFiles()`，对 roster 目录盲——
+  roster 技能里的坏命令、只被 roster 技能派发的角色、只被 roster 技能引用的脚本
+  各自漏检。不在必修 A 的两条负向要求内，批判路已实测确认残留。
+
+#### M2：`suppressionLog` / `lastCrash` 元素级校验（DF-125）
+
+- `loadState()` 对 `suppressionLog` / `lastCrash` 做**元素级**过滤（保留
+  `e && typeof e === 'object' && !Array.isArray(e)` 的条目）；`runTick` 回访循环
+  与 `observationStats` 的抑制指标循环加同一谓词的防御纵深。此前一个 `null` 元素
+  让回访循环抛 `TypeError`、抛点在 `saveState` 之前 → 坏条目原样驻留 state.json、
+  每轮 tick 都死在同一个地方（DF-125 永久失败形态）。
+- 负向：`suppressionLog: [null, {有效条目}]` → `runTick` 不抛、坏条目清理、有效
+  条目正常回访、终态 `saveState` 执行（`tickStartedAt` 被删）；`lastCrash: [null]`
+  → 置空；`observationStats` 直写混合元素 → 不抛、计数只算对象条目。撤回
+  `loadState` 元素过滤 → 用例直接红，恢复后回绿。
+
+#### M2 同类：`budget` 元素/值形状校验（DF-127）
+
+- `emptyState()` 的 `budget` 补 `askedLog: []`；`loadState()` 把非数组 `askedLog`
+  置空、`perSession` 各值非数组的键逐个剔除；`canNotify` / `recordSent` 对
+  `sentLog` / `askedLog` / `perSession[sessionId]` 加 `Array.isArray` 守卫（防御纵深，
+  导出函数可被测试直传）。此前 `state.json` 写 `budget.perSession: {"sess-1":"garbage"}`
+  或 `budget.askedLog: "garbage"` → `canNotify` 的 `within()` 抛
+  `list.filter is not a function`、抛点在 `saveState` 之前 → 同 DF-125 永久失败。
+  HEAD 758db01 同样有此缺陷，本批一次堵完。
+- 负向：`perSession: {"sess-1":"garbage"}`（配真 waiting 会话驱动 `canNotify`）→
+  坏键剔除、`runTick` 不抛、state.json 重写；`askedLog: "garbage"` → 置空；直传坏
+  budget → 不抛。整段删掉 `loadState` 的 budget 清洗 → 用例红（且 `runTick` 抛
+  `list.filter is not a function`）；单独撤回 `canNotify` 的守卫 → 直传用例红。
+
+#### F1：`checkDocConstants` 收表口径收口
+
+- 旧版按「`= 数字前缀`」收表，表达式（`DAY = 24 * HOUR` 记成 24）与小数
+  （`0.2` 记成 0）被截断，活文档写真实值反而红。现在**只收**右侧是纯整数数字
+  字面量、其后只剩 `;` / 注释 / 行尾的 const；表达式、小数、跨文件歧义键整键跳过，
+  活文档提到时打一条不阻塞的 warn。
+- F2：`scripts/` 下点开头的瞬态副本（`.tmp-neg-*` 等）与其余六处同口径跳过。
+- 负向：README 写 `DAY = 86400000` / `STALL_THRESHOLD = 5` / `MAX_READ_BYTES = 1`
+  → 零违规；`MAX_BLOCKS = 6` 改 7 → 门红点名 `stop-verify-hook.mjs`；把收表正则
+  换回旧前缀形态 → `DAY=86400000` 变红；去掉点文件过滤 → 点文件里的键假值红回来。
+
+#### F3：目录规则的 git 权威语义
+
+- 非锚定目录规则（`dist/`）按 git 语义命中**任意层**同名目录（`dist`、`dist/x`、
+  `a/dist`、`a/b/dist/x`）；锚定（`/dist/`）只命中根层；含 `/` 的非锚定规则相对根
+  匹配。`gate-probe.test.mjs` 用真实临时 git 仓 + `git check-ignore`（清空
+  `core.excludesFile`、目录类路径先 mkdir 建出）作权威，逐条对照本仓 `.gitignore`
+  全部 21 条非取反规则，并断言规则表与 `.gitignore` 对账。
+- 负向：把 `dirOnly` 分支换回旧式前缀匹配 → `a/dist` 不再命中，证明新语义真被验证。
+
+#### F4：动态 import 计入可达性
+
+- `checkScriptReachability` 的「被 import 的内部模块」此前只认静态
+  `from './x.mjs'`；本仓 `watch.mjs` 用 `await import('./notify.mjs')` 加载模块，
+  只被动态 import 的模块会被误判真孤儿。现在静态与动态两种形态同口径收集。
+- 负向：父子夹具（父动态 import 子）→ 子不判真孤儿；撤回动态正则与收集循环 →
+  子变红，证明正向用例抓得住回退。
+
+#### F5：`--health` 的 stateDir 接线端到端
+
+- `healthCheck` 的 state-lost 判定此前修对了，但 `--health` 调用点漏传 `stateDir`
+  时没有任何测试会红（复评红队实测：删掉 `stateDir: dir` 后 watch 测试全绿，而
+  端到端 stateLost 从 true 变 false）。新增真子进程用例钉住 CLI 接线本身：见证有
+  保存但无 state.json → 退出码非 0 且输出「状态目录丢失（state-lost）」。
+
+#### F6：回访探测提到循环外
+
+- 回访循环对每条到期记录各调一次 `probeWaiting` 的旧写法，单次
+  O(到期条数 × 会话文件数)，500 条到期 × 33 个会话文件实测 3717ms/tick。同一 tick
+  内 root / nowMs / projectsRoot 都是常量，探测结果必然相同——改为**惰性**提到循环
+  外算一次复用：只有真遇到第一条到期记录才探测，全部已回访 / 全部未到门槛的轮次
+  仍零探测，行为不变（每条到期记录仍有 revisit）。
+
+#### 集成收口：测试数终同步与仓库卫生
+
+- 临时 worktree 全量回归：`node --test scripts/` → tests 2233 / pass 2230 /
+  fail 0 / skipped 3，exit 0（295s）。13 处测试数声明（README ×5 / README-EN ×5 /
+  CLAUDE.md / docs/GUIDE.md / .github/workflows/validate.yml）一次同步到 2233，
+  `scanClaimedNumbers` 复跑 failures=[]。
+- 台账新增 DF-124 / DF-125 / DF-126 / DF-127 四条 `[fixed]`（均含负向验证段），
+  123 → 127、fixed 98 → 102，README.md 与 README-EN.md 分布数字同步。
+- 删除 `.scratch` 空目录（gitignored 的环境瞬态，非仓库内容），消除空目录违规。
+
+**没做 / 没验证（如实记）**：
+- 未在 Linux/CI 上跑全量（仅 Windows 本机）；roster 两层以上更深嵌套、Windows 真
+  守护进程长期行为未验证。
+- 批判路点名的四处先于本批、M2 未覆盖的同型「形状未校验」洞未修（HEAD 同样存在，
+  已在验收报告列为未修项）：state.json 顶层为 null → `loadState` 抛
+  `Cannot read properties of null (reading 'budget')`；`notified` 写成数组 → 去重键
+  在 JSON.stringify 时丢失、同一次等待每轮重发；`budget.sentLog` 元素为可强制转日期
+  的嵌套数组 → `recordSent` 抛 `s.startsWith is not a function`；
+  `observations.jsonl` 含 null 行 → `observationStats` 抛
+  `Cannot read properties of null (reading 'kind')`。
+- 批判路推荐的方案 (b)（取消 `discoverSkillFiles` 的 roster 排除）未采纳，实现选了
+  (a)，残留见 M1 残余「已知取舍」。
+
 ### 2026-12-12 验收 FAIL 修复批：O1 导出枚举、O2 锚定单元用例、O4 前提事实按 root 取数、DF-061 并集恢复、可达性夹具口子、测试互 import 移除、DF-018/054 真实负向用例，测试数 2187 → 2206
 
 验收判定为 FAIL（O4、台账、全局、集成四项不达标）后的修复。每条修法都附负向证据；

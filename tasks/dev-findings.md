@@ -5285,3 +5285,128 @@ node --test scripts/   → tests 2080 / pass 2073 / fail 5  （两次）
   排除同窗口其他路对 check-structure.mjs 的在改状态），两轮均写侧 73/73、
   dispatch-coverage 3/3，0 假红。
 - **状态**：fixed（2026-12-12 收口；写侧改名 + 受影响侧 g 标志 + countFiles 跳点文件，三层互相独立）。
+
+### DF-124 [fixed] 调度接线判据对良性 SKILL 无条件套用 6 条 wiring 要求，局部修复技能被系统性误红（M1）
+
+- **发现于**：2026-12-13 PR #3 事后独立对抗复评（MERGE_BUT_FOLLOW_UP）的收口批
+- **位置**：`scripts/check-structure.mjs` 的 `checkInboxWiring()` / `checkPromptWiring()`。
+  两处此前直接遍历 `discoverSkillFiles()` 返回的**全部** SKILL，把「调度入口必须引用
+  `asked.mjs` / `validate-run.mjs` / `--health` / `--inbox` / `compose-agent-prompt` /
+  `--context-from`」这 6 条 wiring 判据套给每一个技能。一个只做局部修复、不承担调度
+  的第二技能（实测 `.claude/skills/hotfix/SKILL.md`）因此被 6 条全点名，门 exit 1。
+- **影响**：任何新增的非调度技能都会被无条件要求长成 oversight 的样子——判据的适用
+  范围与「谁承担调度」这件事脱钩，是门上的系统性误红，不是单点 bug。
+- **修法（2026-12-13，方向 M1）**：新增 `dispatchSkillFiles()`，把 wiring 判据的
+  扫描范围收回到**调度入口**：`CFG.skillPath`（`.untildone/checks.json` 里的
+  `skillPath`，本仓 = `.claude/skills/oversight/SKILL.md`）∪ 任意一行 trim 后严格等于
+  `<!-- untildone:dispatch-role -->`（`DISPATCH_ROLE_LINE`）的显式自声明。`checkInboxWiring`
+  与 `checkPromptWiring` 改走 `dispatchSkillFiles()`。`checkDocCommands`（DF-061 本体）
+  **不**收窄，仍扫全部 SKILL——它守的是「文档命令可执行」，与「谁承担调度」是两件事。
+- **负向证据（2026-12-13 实测，临时副本）**：
+  · 正向：`.claude/skills/hotfix/SKILL.md`（无标记行）→ 0 条 wiring 点名它；同技能写
+    坏命令 `node scripts/this-does-not-exist-qa.mjs` → `checkDocCommands` 仍红并点名
+    （证明扫描范围没跟着 wiring 缩）。
+  · 对偶：`.claude/skills/hotfix-dispatch/SKILL.md` 写 `DISPATCH_MARK`、缺 wiring →
+    6 条违规逐条点名（asked.mjs / validate-run.mjs / --health / --inbox /
+    compose-agent-prompt / --context-from）。
+  · 有牙：在副本里把两处 `dispatchSkillFiles()` 改回 `discoverSkillFiles()` → 良性
+    hotfix 技能回红；恢复修法后回零。
+- **状态**：fixed（2026-12-13 收口；判据收回到调度入口，良性技能不再被误红）。
+
+### DF-125 [fixed] `suppressionLog` / `lastCrash` 的非对象元素让回访循环死在 tick 里，坏条目原样驻留 state.json（M2）
+
+- **发现于**：2026-12-13 PR #3 事后独立对抗复评的收口批
+- **位置**：`scripts/watch.mjs` 的 `loadState()`（:1040 起）。`loadState` 用
+  `{...base, ...parsed}` 合并外来 `state.json`，此前只验 `suppressionLog` / `lastCrash`
+  **是数组**，不验**元素**形状。`runTick` 的回访循环对 `entry.revisit` 解引用，一个
+  `null` / 字符串 / 数组元素会抛 `TypeError: Cannot read properties of null`；抛点在
+  终态 `saveState` **之前**——坏条目原样驻留 state.json，`startWatch` 的 per-tick catch
+  把它吞成 tick-failed，于是每一轮都死在同一个地方，直到人工修文件。`observationStats`
+  的 `--stats` 路径直接 `JSON.parse` 绕过 loadState，同型缺陷会让它静默归零（「看不见」
+  伪装成「没有」）。
+- **影响**：DF-054 注释里警告的「死在 tick 里」死法——不是崩一次，是永久失败到人工
+  介入。`state.json` 是外来文件，手改 / 旧版本 / 写了一半都可能引入非对象元素。
+- **修法（2026-12-13，M2）**：
+  ① `loadState` 对 `suppressionLog` / `lastCrash` 做**元素级**过滤：保留
+  `e && typeof e === 'object' && !Array.isArray(e)` 的条目，其余剔除；`lastCrash`
+  超 5 条仍截断。注释写明与 `lastTickErrors` 同口径（DF-107 读侧）。
+  ② `runTick` 回访循环加防御纵深：`if (!entry || typeof entry !== 'object') continue;`，
+  不依赖 loadState 已清洗（旧数组可来自不经过 loadState 的直传路径）。
+  ③ `observationStats` 的抑制指标循环加同一谓词，`suppressionTotal` 只计对象条目。
+- **负向证据（2026-12-13 实测，`scripts/watch.test.mjs` 三条真实用例）**：
+  · `state.json` 写 `suppressionLog: [null, {有效条目}]` → `runTick` 不抛、坏条目被
+    清理（`saved.suppressionLog.length === 1`）、有效条目正常回访、终态 `saveState`
+    执行（`tickStartedAt` 被删，DF-106 证据）。
+  · `state.json` 写 `lastCrash: [null]` → `loadState` 置空、`runTick` 后 state.json 的
+    `lastCrash` 为 `[]`。
+  · `observationStats` 直写 `suppressionLog: [null, {对象}, 'garbage']` → 不抛、
+    `suppressionTotal === 1`、`suppressionRevisited === 1`、`suppressionErrorRate === 1`。
+  · 有牙：把 `loadState` 的元素过滤撤回 → 第一条断言直接红（`TypeError`），恢复后回绿。
+- **状态**：fixed（2026-12-13 收口；loadState 元素过滤 + 回访循环守卫 + stats 守卫，三层独立）。
+
+### DF-126 [fixed] `roster/` 目录被 `discoverSkillFiles()` 整体排除，自声明 dispatch 的 roster 技能静默绕过 wiring 判据（M1 残余）
+
+- **发现于**：2026-12-14 红队实锤（M1 收口批的对抗复评）
+- **位置**：`scripts/check-structure.mjs` 的 `discoverSkillFiles()`（:108-128）在 walk 时
+  排除 `node_modules`、`dist`、`roster` 三个目录。`dispatchSkillFiles()`（DF-124）此前
+  只基于 `discoverSkillFiles()` 的结果做过滤，于是 `.claude/skills/roster/wrapper/SKILL.md`
+  里写 `<!-- untildone:dispatch-role -->` 自声明调度入口、缺 `asked.mjs` 时，6 条 wiring
+  判据一条都不跑、门 exit 0（静默放行）。
+- **影响**：roster 原意是「候选/草稿技能」不参与结构校验，但一个**显式自声明承担调度**
+  的 roster 技能被整个绕过 wiring 判据，是门上的静默失效面。红队实测确认：修前该夹具
+  `grep "roster/wrapper"` 命中 0 条、门 exit 0。
+- **修法（2026-12-14，方向 (a)）**：在 `dispatchSkillFiles()` 函数体内**内联**一段
+  `walkRoster`，遍历 `.claude/skills/roster/` 下所有 `SKILL.md`（排除 `node_modules` /
+  `dist`，与主 walk 同口径），把含 `DISPATCH_ROLE_LINE` 标记行的 roster 技能并入候选集。
+  随后原有 filter 仍只认 `CFG.skillPath` 种子或标记行，所以**只有自声明 dispatch 的
+  roster 技能**进入 wiring 判据，良性 roster 技能不进入。`checkDocCommands` 的 roster
+  排除保持不动。walk 刻意内联在函数体内（不抽辅助函数），以便 gate-probe 的「有牙」
+  用例按函数边界整段删除撤回。
+- **负向证据（2026-12-14 实测，`scripts/gate-probe.test.mjs` 三条用例）**：
+  · 正向：`.claude/skills/roster/wrapper/SKILL.md` 写标记行、缺 asked.mjs → 6 条
+    wiring 违规逐条点名 `roster/wrapper/SKILL.md`。
+  · 良性对照：`.claude/skills/roster/benign/SKILL.md`（无标记行，即使含坏命令）→
+    0 条 wiring 点名它。
+  · 有牙：按 `revertRosterInclusion()` 同一 anchor 删掉 roster 并入段 → wrapper 命中
+    回 0（静默）；恢复后回红 6 条。
+- **已知取舍（如实记）**：选方向 (a) 后，`checkDocCommands` / `checkAgentReachability` /
+  `checkScriptReachability` 三处仍走 `discoverSkillFiles()`，对 roster 目录盲——roster
+  技能里的坏命令、只被 roster 技能派发的角色、只被 roster 技能引用的脚本各自漏检。
+  这是方向 (a) 的已知取舍，不在必修 A 的两条负向要求内，批判路已实测确认残留。
+- **状态**：fixed（2026-12-14 收口；roster 下自声明 dispatch 的技能并入 wiring 判据）。
+
+### DF-127 [fixed] `budget.perSession` 各值与 `budget.askedLog` 的形状未校验，`canNotify` 的 `within()` 抛 `list.filter is not a function` 死在 tick 里（M2 同类）
+
+- **发现于**：2026-12-14 锐评 + 红队实锤（M2 收口批的对抗复评）
+- **位置**：`scripts/watch.mjs` 的 `loadState()`（:1036-1059）。`budget.perSession` 此前
+  只验「是对象」（:1041），不校验其**各值**是数组；`budget.askedLog` 完全没进校验，
+  `emptyState()`（:985）也没有 `askedLog` 字段。`canNotify` 的 `within()`（:1291-1295）
+  对 `state.budget.askedLog`（:1318）与 `state.budget.perSession[sessionId]`（:1331）
+  直接 `.filter`。`state.json` 写 `{"budget":{"perSession":{"sess-1":"garbage"}}}` 或
+  `{"budget":{"askedLog":"garbage"}}` → `runTick` 连续抛 `list.filter is not a function`，
+  `tickStartedAt` 驻留，坏值原样保留，与 DF-125 同型永久失败。HEAD 758db01 同样有此
+  缺陷（先于收口批，本批修 M2 时一次堵完）。
+- **影响**：与 DF-125 同型——`state.json` 是外来文件，budget 的形状未校验会让每一轮
+  tick 都死在同一个地方，直到人工修文件。
+- **修法（2026-12-14，M2 五项）**：
+  ① `emptyState()` 的 `budget` 补 `askedLog: []`（与 `sentLog` / `perSession` 同位置）。
+  ② `loadState()`：`askedLog` 非数组置空；`perSession` 各值非数组的键逐个 `delete`。
+     注释写明因果链（`within()` 抛 `list.filter is not a function`，抛点在 `saveState`
+     之前 → 同 DF-125 永久失败）。
+  ③ `canNotify()`：取 `budget` 前先做对象守卫，`sentLog` / `askedLog` /
+     `perSession[sessionId]` 三处取数全部先过 `Array.isArray`，不依赖 loadState 已清洗
+     （防御纵深，导出函数可被测试直传）。
+  ④ `recordSent()`：`budget` / `perSession` / `perSession[sessionId]` / `sentLog` /
+     `askedLog` 同样加 `Array.isArray` 守卫。
+- **负向证据（2026-12-14 实测，`scripts/watch.test.mjs` 三条真实用例）**：
+  · `state.json` 写 `budget.perSession: {"sess-1":"garbage"}`（配真 waiting 会话驱动
+    `canNotify`）→ `loadState` 剔除坏键、`runTick` 不抛、state.json 重写后
+    `perSession['sess-1']` 是数组、终态 `saveState` 执行（`tickStartedAt` 被删）。
+  · `state.json` 写 `budget.askedLog: "garbage"` → `loadState` 置空、`runTick` 不抛、
+    state.json 重写后 `askedLog` 为 `[]`。
+  · 直传坏 budget（绕开 loadState）→ `canNotify` / `recordSent` 不抛，坏值被当成空额度。
+  · 有牙：把 `loadState` 的 budget 清洗整段删掉 → 前两条断言直接红（且 `runTick` 抛
+    `list.filter is not a function`）；单独撤回 `canNotify` 的 `Array.isArray` 守卫 →
+    直传用例红。两次撤回都有牙。
+- **状态**：fixed（2026-12-14 收口；emptyState 补字段 + loadState 清洗 + canNotify/recordSent
+  防御纵深，四处独立）。
