@@ -982,7 +982,7 @@ export function emptyState() {
     lastProbeAt: null,
     lastFullScanAt: null,
     notified: {},
-    budget: { day: null, sent: 0, sentLog: [], perSession: {} },
+    budget: { day: null, sent: 0, sentLog: [], perSession: {}, askedLog: [] },
     muteUntil: null,
     // 最近一轮 tick 里「判活见证 / 归属元数据写不进」的留痕（DF-107 读侧）。
     // 它由 `runTick` **每轮覆盖写**（成功的一轮写空数组），所以它描述的是现状，
@@ -1039,15 +1039,38 @@ export function loadState(dir, { logger = null, nowMs = Date.now() } = {}) {
   };
   if (!Array.isArray(state.budget.sentLog)) state.budget.sentLog = [];
   if (typeof state.budget.perSession !== 'object' || !state.budget.perSession) state.budget.perSession = {};
+  // budget 也是**外来文件数据**，与 lastTickErrors 同一条规矩：形状不验就原样用。
+  // 这里两个字段的形状没校验会让 `canNotify` 的 `within()` 抛
+  // `list.filter is not a function` —— 抛点在终态 `saveState` 之前，坏值原样驻留
+  // state.json，每一轮 tick 都死在同一个地方（DF-125 的永久失败形态，不是崩一次）。
+  //   · `askedLog` 只验「数组」不够——`within()` 对元素做 `Date.parse`，非字符串
+  //     只是被过滤，不抛；但非数组值本身就会让 `.filter` 抛。
+  //   · `perSession` 的**每个值**同样会被 `within()` 直接 `.filter`，只验
+  //     「perSession 是对象」挡不住 `{ "sess-1": "garbage" }`。
+  if (!Array.isArray(state.budget.askedLog)) state.budget.askedLog = [];
+  {
+    const per = state.budget.perSession;
+    for (const k of Object.keys(per)) {
+      if (!Array.isArray(per[k])) delete per[k];
+    }
+  }
   // `lastTickErrors` 是外来文件里的数据，**必须先验形状再用**（DF-107 读侧）。
   // `loadState` 用 `{...base, ...parsed}` 合并，一个非数组值（手改、旧版本、写了一半的
   // 文件）会原样进来；`healthCheck` 随后对它的迭代会在 `--health` 里抛 TypeError ——
   // 那是把「看不见」换成「炸掉」，比原缺陷更坏。budget.sentLog / notified 同一条规矩。
   if (!Array.isArray(state.lastTickErrors)) state.lastTickErrors = [];
   else state.lastTickErrors = state.lastTickErrors.filter((e) => e && typeof e === 'object' && typeof e.msg === 'string');
-  // 新增字段的校验（DF-018 / DF-054）
+  // 新增字段的校验（DF-018 / DF-054 / DF-125）
+  //
+  // **元素级**校验，与上面 `lastTickErrors` 同口径：外来文件里的数组可能含 null /
+  // 字符串 / 数组（手改、旧版本、写了一半）。只验「是数组」不够 —— 回访循环对里层
+  // `entry.revisit` 的解引用会抛 `TypeError: Cannot read properties of null`，
+  // 而抛点在 `saveState` 之前，于是坏条目原样驻留、每一轮 tick 都死在同一个地方
+  // （DF-125：不是崩一次，是永久失败到人工修文件为止）。
   if (!Array.isArray(state.suppressionLog)) state.suppressionLog = [];
+  else state.suppressionLog = state.suppressionLog.filter((e) => e && typeof e === 'object' && !Array.isArray(e));
   if (!Array.isArray(state.lastCrash)) state.lastCrash = [];
+  else state.lastCrash = state.lastCrash.filter((e) => e && typeof e === 'object' && !Array.isArray(e));
   if (state.lastCrash.length > 5) state.lastCrash.length = 5;
 
   // 已通知条目会永久占据去重表。会话被清理后（Claude Code 会删临时 transcript），
@@ -1297,7 +1320,13 @@ export function canNotify(state, sessionId, nowMs, kind = null) {
     const until = Date.parse(state.muteUntil);
     if (Number.isFinite(until) && nowMs < until) return { ok: false, why: 'muted' };
   }
-  const sentLog = within(state.budget.sentLog || [], nowMs, DAY);
+  // 防御纵深（DF-125 同类）：`within()` 对入参直接 `.filter`。`loadState` 已把
+  // budget 的各数组清洗过，但 `canNotify` 是导出函数，测试与未来调用方可以直传
+  // 未过 loadState 的 state —— 一个非数组的 askedLog / perSession[x] 会让这里抛
+  // `list.filter is not a function`，在 runTick 里就是每一轮都死在同一个地方的
+  // 永久失败（DF-125）。所以每处取数都先过 Array.isArray，不依赖上游已清洗。
+  const budget = state.budget && typeof state.budget === 'object' ? state.budget : {};
+  const sentLog = within(Array.isArray(budget.sentLog) ? budget.sentLog : [], nowMs, DAY);
 
   // ASKED 单独计额。
   //
@@ -1307,7 +1336,7 @@ export function canNotify(state, sessionId, nowMs, kind = null) {
   //
   // 不调高全局上限（那会让通知变吵），而是给 ASKED 一个**独立的小额度**：
   // 它每条都对应一个「你该拍板的事」，不该被别的通知挤掉，也不该挤掉别的。
-  const askedLog = within((state.budget.askedLog || []), nowMs, DAY);
+  const askedLog = within(Array.isArray(budget.askedLog) ? budget.askedLog : [], nowMs, DAY);
   if (kind === 'ASKED') {
     if (askedLog.length >= ASKED_MAX_24H) return { ok: false, why: 'asked-24h' };
     // ASKED 仍受最小间隔约束，避免一次 5 条同时炸出来
@@ -1320,7 +1349,10 @@ export function canNotify(state, sessionId, nowMs, kind = null) {
 
   if (sentLog.length >= GLOBAL_MAX_24H) return { ok: false, why: 'global-24h' };
 
-  const mine = within((state.budget.perSession || {})[sessionId] || [], nowMs, DAY);
+  const mineList = budget.perSession && typeof budget.perSession === 'object'
+    ? budget.perSession[sessionId]
+    : undefined;
+  const mine = within(Array.isArray(mineList) ? mineList : [], nowMs, DAY);
   if (mine.length >= PER_SESSION_MAX_24H) return { ok: false, why: 'per-session-24h' };
 
   if (sentLog.length) {
@@ -1332,17 +1364,26 @@ export function canNotify(state, sessionId, nowMs, kind = null) {
 
 export function recordSent(state, sessionId, nowMs = Date.now(), kind = null) {
   const iso = new Date(nowMs).toISOString();
-  state.budget = state.budget || { day: null, sent: 0, sentLog: [], perSession: {} };
-  state.budget.sentLog = [...within(state.budget.sentLog || [], nowMs, DAY), iso];
-  const per = state.budget.perSession || {};
-  per[sessionId] = [...within(per[sessionId] || [], nowMs, DAY), iso];
+  state.budget = state.budget && typeof state.budget === 'object'
+    ? state.budget
+    : { day: null, sent: 0, sentLog: [], perSession: {}, askedLog: [] };
+  // 防御纵深（DF-125 同类）：本函数是导出面，可被直传未过 `loadState` 的 state。
+  // `within()` 对入参直接 `.filter`，非数组值会抛 `list.filter is not a function`；
+  // 在 runTick 里抛点又在终态 `saveState` 之前 —— 那就是每轮复发的永久失败。
+  state.budget.sentLog = [...within(Array.isArray(state.budget.sentLog) ? state.budget.sentLog : [], nowMs, DAY), iso];
+  const per = state.budget.perSession && typeof state.budget.perSession === 'object'
+    ? state.budget.perSession
+    : {};
+  const mine = Array.isArray(per[sessionId]) ? per[sessionId] : [];
+  per[sessionId] = [...within(mine, nowMs, DAY), iso];
   state.budget.perSession = per;
   // 顺带把「今天的计数」维护成文档里的形状
   state.budget.day = iso.slice(0, 10);
   state.budget.sent = state.budget.sentLog.filter((s) => s.startsWith(String(state.budget.day))).length;
   // ASKED 走独立额度（见 canNotify 注释），单独记一份
   if (kind === "ASKED") {
-    state.budget.askedLog = [...within(state.budget.askedLog || [], nowMs, DAY), iso];
+    const asked = Array.isArray(state.budget.askedLog) ? state.budget.askedLog : [];
+    state.budget.askedLog = [...within(asked, nowMs, DAY), iso];
   }
   return state;
 }
@@ -2301,14 +2342,21 @@ export function observationStats(dir) {
       if (state.suppressionLog && Array.isArray(state.suppressionLog)) {
         let revisited = 0;
         let stillWaiting = 0;
+        // 元素级守卫（DF-125）：这里直接 JSON.parse，绕过了 loadState 的过滤 ——
+        // 一个 null / 非对象条目会让 `entry.revisit` 抛 TypeError，被外层 catch 吞掉，
+        // 于是整个 --stats 的抑制指标静默归零（「看不见」伪装成「没有」）。
+        // 谓词与 loadState 的 filter 同一份（含数组排除）；suppressionTotal 只计对象元素。
+        let total = 0;
         for (const entry of state.suppressionLog) {
+          if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+          total++;
           if (entry.revisit) {
             revisited++;
             if (entry.revisit.stillWaiting) stillWaiting++;
           }
         }
         res.suppressionRevisited = revisited;
-        res.suppressionTotal = state.suppressionLog.length;
+        res.suppressionTotal = total;
         if (revisited > 0) {
           res.suppressionErrorRate = stillWaiting / revisited;
         }
@@ -3068,7 +3116,21 @@ export async function runTick({
     // 回访时重新探测该会话的当前状态
     const TOO_RECENT_MS = unclassifiableMinIdleSec(env) * 1000;
     if (state.suppressionLog && state.suppressionLog.length) {
+      // **探测提到循环外，算一次复用（DF-125 顺带；F6）。**
+      // 回访循环对每条到期记录各调一次 probeWaiting 的旧写法，单次 O(到期条数 × 会话文件数)：
+      // 500 条到期 × 33 个会话文件实测 3717ms/tick。而同一 tick 内 root / nowMs /
+      // projectsRoot 都是常量，探测结果在这一轮里必然相同 —— 逐条重算不产生任何新信息。
+      // **惰性**：只有真的遇到第一条到期记录才探测，所以「全部已回访 / 全部未到门槛」
+      // 的轮次仍然零探测，与旧实现的成本行为一致。探测失败时全部按 PROBE_FAILED 记，
+      // 与旧实现逐条 catch 的结论一致。
+      let waitingProbe = null;
+      let waitingProbeComputed = false;
+      let waitingProbeError = false;
       for (const entry of state.suppressionLog) {
+        // 防御纵深（DF-125）：loadState 已把非对象元素过滤掉，但旧数组可能来自
+        // 不经过 loadState 的直传路径（测试注入、未来调用方）。一个 null 条目
+        // 不该让整轮 tick 死在 `entry.revisit` 上。
+        if (!entry || typeof entry !== 'object') continue;
         if (entry.revisit) continue; // 已回访
         const entryAt = Date.parse(entry.at);
         if (!Number.isFinite(entryAt)) continue;
@@ -3079,9 +3141,17 @@ export async function runTick({
         // `defaultStateDir(env).replace('Overwatch','projects')`，而状态目录与
         // Claude 配置目录根本不是同一个根，那个路径永远不存在，probeWaiting
         // 直接返回空 → 每条回访都会被记成「不再等待」（假的正确率）。
+        if (!waitingProbeComputed) {
+          waitingProbeComputed = true;
+          try {
+            waitingProbe = probeWaiting(join(root, 'sessions'), { nowMs, projectsRoot });
+          } catch {
+            waitingProbeError = true;
+          }
+        }
         try {
-          const waiting = probeWaiting(join(root, 'sessions'), { nowMs, projectsRoot });
-          const sess = waiting.found.find(f => f.sessionId === entry.sessionId);
+          if (waitingProbeError) throw new Error('probeWaiting failed');
+          const sess = waitingProbe.found.find(f => f.sessionId === entry.sessionId);
           const stillWaiting = !!sess && sess.state === 'WAITING';
           entry.revisit = { at: new Date(nowMs).toISOString(), stillWaiting, state: sess?.state || 'UNKNOWN' };
         } catch {

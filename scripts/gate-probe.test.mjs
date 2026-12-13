@@ -367,9 +367,6 @@ test('O1 · 注入 .tmp-neg-999.mjs（完整但无导出）→ 修前 checkImpor
     // 修前必须能看到针对 .tmp-neg-999.mjs 的 checkImportable 失败
     const violBefore = violationLines(resBefore.out);
     const hasTmpNeg999Before = violBefore.some((l) => l.includes('.tmp-neg-999.mjs') && /import.*失败|导出函数时失败|import:|TypeError.*tmp-neg-999-fixture/.test(l));
-    if (!hasTmpNeg999Before) {
-      console.log('DEBUG: violBefore =', violBefore);
-    }
     assert.ok(hasTmpNeg999Before,
       `修前违规里未点名 .tmp-neg-999.mjs 的 checkImportable 失败：\n${violBefore.join('\n')}`);
 
@@ -482,6 +479,15 @@ test('O2 · /rootonly.txt 锚定根：只匹配根层级，不递归子目录（
   assert.equal(dist.test('dist'), true, '/dist/ 命中根级目录本身');
   assert.equal(dist.test('dist/x.mjs'), true, '/dist/ 命中根级目录里的内容');
   assert.equal(dist.test('a/dist'), false, '/dist/ 不得命中子目录同名目录');
+  // F3（2026-12-13）：**非锚定**目录规则 `dist/` 必须命中任意层的同名目录 ——
+  // git check-ignore 实测如此（临时仓 + core.excludesFile= 清空验证过）。
+  const distAny = compileGitignoreRule('dist/');
+  assert.equal(distAny.dirOnly, true, 'dist/ 是目录规则');
+  assert.equal(distAny.test('dist'), true, 'dist/ 命中根级目录本身');
+  assert.equal(distAny.test('dist/x'), true, 'dist/ 命中根级目录里的内容');
+  assert.equal(distAny.test('a/dist'), true, 'dist/ 按 git 语义命中任意层同名目录（a/dist）');
+  assert.equal(distAny.test('a/b/dist/x'), true, 'dist/ 命中任意层同名目录里的内容（a/b/dist/x）');
+  assert.equal(distAny.test('adist'), false, 'dist/ 不得命中段内同名前缀（adist）');
   const logs = compileGitignoreRule('*.log');
   assert.equal(logs.test('a/b/c.log'), true, '*.log 命中任意层');
   const keep = compileGitignoreRule('!keep.txt');
@@ -503,6 +509,134 @@ test('O2 负向 · 把 anchored 改坏 → /rootonly.txt 误判忽略 a/rootonly
   // 两条合起来才把锚定语义钉死。
   assert.equal(compileBroken('/rootonly.txt').test('a/rootonly.txt'), true,
     '破坏锚定后 /rootonly.txt 仍不命中 a/rootonly.txt —— 负向用例抓不住回退');
+});
+
+// ── (g2) F3：目录规则的 git 权威矩阵（2026-12-13）───────────────────────
+//
+// 非锚定目录规则 `dist/` 在 git 里命中**任意层**的同名目录（dist、dist/x、
+// a/dist、a/b/dist/x），锚定 `/dist/` 只命中根层。用真实临时 git 仓问
+// `git check-ignore` 作权威 —— 但两个坑必须显式规避（2026-12-13 本机实测）：
+//   · 全局 excludesFile 会注入幽灵命中（本机全局 ignore 含
+//     `**/.claude/settings.local.json`），必须 `-c core.excludesFile=` 清空；
+//   · `--no-index` 下不存在的目录对 `dist/` 答 NO —— 目录类路径必须先 mkdir 建出。
+//
+// 只覆盖本仓 22 条规则的形状；`?` / `[...]` 仍不展开（既有注释口径）。取反规则
+// （`!tasks/runs/.gitkeep`）与其配对规则按整文件顺序单独验 —— 单条隔离会失真。
+
+/** 单条规则 × 一组路径：临时 git 仓 + check-ignore 对照 compileGitignoreRule。 */
+function assertRuleAgainstGit(rule, paths, label) {
+  const dir = mkdtempSync(join(tmpdir(), 'ow-gitrule-'));
+  try {
+    spawnSync('git', ['init', '-q', '.'], { cwd: dir });
+    writeFileSync(join(dir, '.gitignore'), rule + '\n');
+    for (const p of paths) {
+      const segs = p.split('/');
+      // 建出每一级父目录与路径本身（路径按目录建：目录规则的判据对象是目录；
+      // 文件规则对「同名目录」的命中与对文件一致 —— 上面实测过）。
+      for (let i = 1; i <= segs.length; i++) {
+        mkdirSync(join(dir, ...segs.slice(0, i)), { recursive: true });
+      }
+    }
+    const r = spawnSync('git', ['-c', 'core.excludesFile=', 'check-ignore', '--stdin'], {
+      cwd: dir, input: paths.join('\n') + '\n', encoding: 'utf8',
+    });
+    assert.equal(r.status, 0, `${label}：git check-ignore 用法失败：${r.stderr}`);
+    const gitYes = new Set((r.stdout || '').split('\n').filter(Boolean));
+    const compiler = loadGitignoreRules(readFileSync(join(REPO, GATE), 'utf8')).compileGitignoreRule;
+    const c = compiler(rule);
+    for (const p of paths) {
+      assert.equal(c.test(p), gitYes.has(p),
+        `${label}：规则 ${JSON.stringify(rule)} 对路径 ${p} 与 git 不同判`
+        + `（git=${gitYes.has(p)}，编译判据=${c.test(p)}）`);
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+
+test('F3 · 非锚定目录规则与锚定目录规则：git 权威矩阵逐规则同判', () => {
+  // 本仓 `.gitignore` 全部 21 条非取反规则 × 各自的合成路径集（取反的一条
+  // 与其配对规则按整文件顺序在下一个用例单独验）。规则表是 `.gitignore` 的
+  // 形状快照 —— 新增规则时这里不会自动跟上，但新增规则本身有 `.gitignore`
+  // 的改动可见；本用例守的是「已声明形状与 git 同判」。
+  const RULE_PATHS = [
+    ['.claude/settings.local.json', ['.claude/settings.local.json', 'a/.claude/settings.local.json']],
+    ['CLAUDE.local.md', ['CLAUDE.local.md', 'a/CLAUDE.local.md']],
+    ['*.local.md', ['x.local.md', 'a/b.local.md', 'x.local.md.bak']],
+    ['local/', ['local', 'local/x', 'a/local', 'a/local/x', 'alocal']],
+    ['tasks/runs/*', ['tasks/runs/x', 'tasks/runs/.gitkeep', 'a/tasks/runs/x']],
+    ['.claude/.ow-*', ['.claude/.ow-gate-secret', '.claude/.ow-x', 'a/.claude/.ow-x', '.claude/x']],
+    ['node_modules/', ['node_modules', 'node_modules/x', 'a/node_modules', 'a/node_modules/x']],
+    ['*.log', ['x.log', 'a/b.log', 'x.logx']],
+    ['tmp/', ['tmp', 'tmp/x', 'a/tmp', 'a/tmp/x', 'tmpx']],
+    ['.tmp-analysis/', ['.tmp-analysis', '.tmp-analysis/x', 'a/.tmp-analysis', 'a/.tmp-analysis/x']],
+    ['.tmp-*', ['.tmp-qa.json', 'a/.tmp-qa.json', '.tmp-analysis2']],
+    ['.scratch/', ['.scratch', '.scratch/x', 'a/.scratch', 'a/.scratch/x']],
+    ['.DS_Store', ['.DS_Store', 'a/.DS_Store']],
+    ['Thumbs.db', ['Thumbs.db', 'a/Thumbs.db']],
+    ['docs/research/2026-11-02-host-interfaces.md', ['docs/research/2026-11-02-host-interfaces.md', 'a/docs/research/2026-11-02-host-interfaces.md']],
+    ['docs/research/2026-11-02-path-a-ipc.md', ['docs/research/2026-11-02-path-a-ipc.md']],
+    ['docs/research/2026-11-02-path-a-recount.md', ['docs/research/2026-11-02-path-a-recount.md']],
+    ['docs/research/2026-11-02-path-b-gateway.md', ['docs/research/2026-11-02-path-b-gateway.md']],
+    ['docs/research/2026-11-02-path-b-recount.md', ['docs/research/2026-11-02-path-b-recount.md']],
+    ['scripts/install/start-watch.vbs', ['scripts/install/start-watch.vbs', 'a/scripts/install/start-watch.vbs']],
+    ['dist/', ['dist', 'dist/x', 'a/dist', 'a/dist/x', 'a/b/dist/x', 'adist']],
+  ];
+  // 与 .gitignore 的对账：规则表必须覆盖全部非取反规则（漏一条要红 —— 否则
+  // 「矩阵只跑了一半」与「全部同判」同形）。
+  const repoRules = readFileSync(join(REPO, '.gitignore'), 'utf8')
+    .split('\n').map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
+  const nonNegated = repoRules.filter((r) => !r.startsWith('!'));
+  assert.deepEqual(RULE_PATHS.map(([r]) => r).sort(), [...nonNegated].sort(),
+    '.gitignore 的规则集与 F3 矩阵的规则表不一致 —— 新增/删除规则时请同步本用例');
+  for (const [rule, paths] of RULE_PATHS) {
+    assertRuleAgainstGit(rule, paths, rule);
+  }
+});
+
+test('F3 · 取反规则按整文件顺序验：!tasks/runs/.gitkeep 在 tasks/runs/* 之后把占位文件救回来', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ow-gitrule-neg-'));
+  try {
+    spawnSync('git', ['init', '-q', '.'], { cwd: dir });
+    const rules = ['tasks/runs/*', '!tasks/runs/.gitkeep'];
+    writeFileSync(join(dir, '.gitignore'), rules.join('\n') + '\n');
+    mkdirSync(join(dir, 'tasks', 'runs'), { recursive: true });
+    writeFileSync(join(dir, 'tasks', 'runs', '.gitkeep'), '');
+    writeFileSync(join(dir, 'tasks', 'runs', 'x.json'), '');
+    const paths = ['tasks/runs/x.json', 'tasks/runs/.gitkeep'];
+    const r = spawnSync('git', ['-c', 'core.excludesFile=', 'check-ignore', '--stdin'], {
+      cwd: dir, input: paths.join('\n') + '\n', encoding: 'utf8',
+    });
+    assert.equal(r.status, 0, `git check-ignore 用法失败：${r.stderr}`);
+    const gitYes = new Set((r.stdout || '').split('\n').filter(Boolean));
+    // 与门一致：从后往前找第一条命中的规则，取反则返回 false。
+    const compiler = loadGitignoreRules(readFileSync(join(REPO, GATE), 'utf8')).compileGitignoreRule;
+    const compiled = rules.map(compiler);
+    const ours = (p) => {
+      for (let i = compiled.length - 1; i >= 0; i--) {
+        if (compiled[i].test(p)) return !compiled[i].negate;
+      }
+      return false;
+    };
+    for (const p of paths) {
+      assert.equal(ours(p), gitYes.has(p),
+        `取反顺序对 ${p} 与 git 不同判（git=${gitYes.has(p)}，判据=${ours(p)}）`);
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('F3 有牙 · 把 dirOnly 分支换回旧式前缀匹配 → a/dist 不再命中（新语义真被验证）', () => {
+  const src = readFileSync(join(REPO, GATE), 'utf8');
+  // 旧实现：p === r || p.startsWith(r + '/') —— 非锚定 dist/ 对 a/dist 答 false。
+  // 精确替换新加的段级分支断言块。
+  const anchor = '    if (!anchored && !r.includes(\'/\')) {\n'
+    + '      return { negate, dirOnly, test: (p) => p.split(\'/\').some((seg) => re.test(seg)) };\n'
+    + '    }';
+  assert.ok(src.includes(anchor), '没有匹配到 F3 的段级分支 —— 本负向用例的前提失效');
+  const broken = src.replace(anchor, '    // 故意回退：段级匹配缺失');
+  const { compileGitignoreRule: compileBroken } = loadGitignoreRules(broken);
+  assert.equal(compileBroken('dist/').test('a/dist'), false,
+    '回退后 dist/ 仍命中 a/dist —— 负向用例抓不住回退');
+  assert.equal(compileBroken('dist/').test('dist'), true,
+    '回退后 dist/ 不再命中根级 dist —— 回退形态与旧实现不一致');
 });
 
 // ── (h) O3 checkDocConstants export const 检测（2026-12-12）────────────────────
@@ -574,6 +708,384 @@ test('DF-061 · README（LIVING_DOCS）里不存在的 --flag 与第二份 SKILL
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+// ── (i2) M1：wiring 判据只对调度入口成立（2026-12-13）───────────────────
+//
+// M1（PR #3 的回归）：`checkInboxWiring` / `checkPromptWiring` 被改成对
+// `discoverSkillFiles()` 的全部 SKILL 无条件套用「调度入口必须引用 asked.mjs /
+// validate-run.mjs / --health / --inbox / compose-agent-prompt / --context-from」，
+// 一个只做局部修复的良性第二技能因此被系统性误红（实测 6 条违规）。
+//
+// 判据收回到：`CFG.skillPath` ∪ 显式自声明 dispatch 角色（任意一行 trim 后
+// 严格等于 `<!-- untildone:dispatch-role -->`）。DF-061 的 checkDocCommands
+// 本体**不**收窄 —— 见下面第二个用例。
+
+const DISPATCH_MARK = '<!-- untildone:dispatch-role -->';
+
+/** 只取点名某个 SKILL 路径的违规行。全局 exit 0 不作断言：
+ *  副本基线可能因与本用例无关的数字对账而红（文件头注释的既有口径）。 */
+const namedViolations = (out, needle) => violationLines(out).filter((l) => l.includes(needle));
+
+test('M1 · 良性第二技能不承担调度 → 零条 wiring 违规点名它（修前 6 条全指向它）', () => {
+  const dir = fixture();
+  try {
+    mkdirSync(join(dir, '.claude', 'skills', 'hotfix'), { recursive: true });
+    writeFileSync(join(dir, '.claude', 'skills', 'hotfix', 'SKILL.md'),
+      '# hotfix\n\n处理紧急修复的最小技能，不涉及后台监控。\n');
+    const res = runGate(dir);
+    const named = namedViolations(res.out, '.claude/skills/hotfix/SKILL.md');
+    assert.equal(named.length, 0,
+      `良性第二技能被 wiring 判据误红（M1 回归）：\n${named.join('\n')}\n${res.out.slice(-1200)}`);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('M1 负向对偶一 · 同技能写坏命令 → checkDocCommands 仍红并点名（DF-061 本体不许缩）', () => {
+  const dir = fixture();
+  try {
+    mkdirSync(join(dir, '.claude', 'skills', 'hotfix'), { recursive: true });
+    writeFileSync(join(dir, '.claude', 'skills', 'hotfix', 'SKILL.md'),
+      '# hotfix\n\n处理紧急修复的最小技能，不涉及后台监控。\n\n'
+      + 'node scripts/this-does-not-exist-qa.mjs --bogus-qa\n');
+    const res = runGate(dir);
+    const named = namedViolations(res.out, '.claude/skills/hotfix/SKILL.md');
+    assert.ok(named.some((l) => l.includes('this-does-not-exist-qa.mjs')),
+      `良性技能里的坏命令没被 checkDocCommands 抓到（扫描范围跟着 wiring 缩了）：\n${named.join('\n')}`);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('M1 负向对偶二 · 自声明 dispatch 的第二技能缺 wiring → 6 条违规点名它', () => {
+  const dir = fixture();
+  try {
+    mkdirSync(join(dir, '.claude', 'skills', 'hotfix-dispatch'), { recursive: true });
+    writeFileSync(join(dir, '.claude', 'skills', 'hotfix-dispatch', 'SKILL.md'),
+      `# hotfix-dispatch\n\n${DISPATCH_MARK}\n\n处理紧急修复的最小技能。\n`);
+    const res = runGate(dir);
+    const named = namedViolations(res.out, '.claude/skills/hotfix-dispatch/SKILL.md');
+    for (const needle of ['asked.mjs', 'validate-run.mjs', '--health', '--inbox',
+      'compose-agent-prompt', '--context-from']) {
+      assert.ok(named.some((l) => l.includes(needle)),
+        `自声明 dispatch 的技能缺 ${needle} 时没有被点名：\n${named.join('\n')}`);
+    }
+    assert.equal(named.length, 6,
+      `自声明 dispatch 的技能应有 6 条 wiring 违规，实际 ${named.length} 条：\n${named.join('\n')}`);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('M1 保住 oversight · 调度入口（CFG.skillPath）移掉 asked.mjs 仍红并点名', () => {
+  const dir = fixture();
+  try {
+    const skill = join(dir, '.claude', 'skills', 'oversight', 'SKILL.md');
+    const text = readFileSync(skill, 'utf8');
+    const broken = text.split('asked.mjs').join('asked-removed-qa');
+    assert.notEqual(broken, text, '没有在 oversight/SKILL.md 里找到 asked.mjs —— 夹具前提失效');
+    writeFileSync(skill, broken);
+    const res = runGate(dir);
+    const named = namedViolations(res.out, '.claude/skills/oversight/SKILL.md');
+    assert.ok(named.some((l) => l.includes('asked.mjs')),
+      `调度入口移掉 asked.mjs 后没有被点名：\n${named.join('\n')}`);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('M1 有牙 · 把两个 wiring 检查改回 discoverSkillFiles() → 良性技能用例变红；恢复后回绿', () => {
+  const dir = fixture();
+  try {
+    // 撤回形态：判据范围回到「全部 SKILL」—— 这正是 PR #3 引入的回归。
+    const gatePath = join(dir, GATE);
+    const original = readFileSync(gatePath, 'utf8');
+    const anchor = '  const skillFiles = dispatchSkillFiles();\n  for (const skillPath of skillFiles) {';
+    const count = original.split(anchor).length - 1;
+    assert.equal(count, 2, `应当恰好有两个 check 使用 dispatchSkillFiles()，实际 ${count} —— 本负向用例前提失效`);
+    writeFileSync(gatePath, original.split(anchor).join(
+      '  const skillFiles = discoverSkillFiles();\n  for (const skillPath of skillFiles) {'));
+    mkdirSync(join(dir, '.claude', 'skills', 'hotfix'), { recursive: true });
+    writeFileSync(join(dir, '.claude', 'skills', 'hotfix', 'SKILL.md'),
+      '# hotfix\n\n处理紧急修复的最小技能，不涉及后台监控。\n');
+    let res = runGate(dir);
+    let named = namedViolations(res.out, '.claude/skills/hotfix/SKILL.md');
+    assert.ok(named.length >= 1,
+      `撤回 M1 后良性技能没有变红 —— 正向用例抓不住回退：\n${named.join('\n')}`);
+
+    // 恢复修法：同一副本、同一技能，必须回到零条。
+    writeFileSync(gatePath, original);
+    res = runGate(dir);
+    named = namedViolations(res.out, '.claude/skills/hotfix/SKILL.md');
+    assert.equal(named.length, 0,
+      `恢复修法后良性技能仍被点名：\n${named.join('\n')}`);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ── (i2b) M1 残余：调度入口不得因字符串比较形状被静默排除（2026-12-13）──
+//
+// 批判路实测（2026-12-13）：`dispatchSkillFiles()` 若只用
+// `relOf(abs) === CFG.skillPath` 字符串全等识别调度入口，两种情形会让入口
+// 被整个排除、wiring 判据一条不跑、门 exit 0：
+//   · Windows 大小写不敏感：skillPath 写 `Oversight`、磁盘是 `oversight` ——
+//     join(ROOT, skillPath) 读得到真文件，但发现集里的磁盘名与配置不等；
+//   · skillPath 位于 `.claude/skills/` 之外：discoverSkillFiles() 扫不到它。
+// 同一棵树上 8de25bb 的门都会红（它直接 join(ROOT, skillPath) 读）。
+// 修法：种子路径 `join(ROOT, CFG.skillPath)` 按物理路径并入扫描集合。
+
+/** 把副本里的 dispatchSkillFiles 整体换回「仅字符串全等」的旧形态。 */
+function revertDispatchSeeding(dir) {
+  const gatePath = join(dir, GATE);
+  const src = readFileSync(gatePath, 'utf8');
+  const start = src.indexOf('function dispatchSkillFiles');
+  assert.ok(start >= 0, '源码里找不到 dispatchSkillFiles —— 本负向用例前提失效');
+  const end = src.indexOf('\n}', start);
+  assert.ok(end > start, 'dispatchSkillFiles 的函数体边界（顶格 }）没找到 —— 本负向用例前提失效');
+  const old = [
+    'function dispatchSkillFiles() {',
+    '  return discoverSkillFiles().filter((abs) => {',
+    '    if (relOf(abs) === CFG.skillPath) return true;',
+    "    let t = '';",
+    "    try { t = readFileSync(abs, 'utf8'); } catch { return false; }",
+    '    return t.split(\'\\n\').some((line) => line.trim() === DISPATCH_ROLE_LINE);',
+    '  });',
+    '}',
+  ].join('\n');
+  writeFileSync(gatePath, src.slice(0, start) + old + src.slice(end + 2));
+  return src;
+}
+
+test('M1 残余 · skillPath 大小写与磁盘不一致（Windows 不敏感 / Linux 回退）：入口移掉 asked.mjs 仍红', () => {
+  const dir = fixture();
+  try {
+    const cfgPath = join(dir, '.untildone', 'checks.json');
+    const cfg = JSON.parse(readFileSync(cfgPath, 'utf8'));
+    cfg.skillPath = '.claude/skills/Oversight/SKILL.md';
+    writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
+    const skill = join(dir, '.claude', 'skills', 'oversight', 'SKILL.md');
+    const text = readFileSync(skill, 'utf8');
+    const broken = text.split('asked.mjs').join('asked-removed-qa');
+    assert.notEqual(broken, text, '没有在 oversight/SKILL.md 里找到 asked.mjs —— 夹具前提失效');
+    writeFileSync(skill, broken);
+
+    const res = runGate(dir);
+    const named = namedViolations(res.out, '.claude/skills/oversight/SKILL.md');
+    assert.ok(named.some((l) => l.includes('asked.mjs')),
+      `大小写不一致的 skillPath 把调度入口排除在 wiring 之外（M1 残余回归）：\n${named.join('\n')}\n${res.out.slice(-1200)}`);
+
+    // 有牙：同一副本把种子并入逻辑撤回（仅字符串全等）→ 同一夹具必须静默。
+    // 断言「门真的跑出了一个裁决」——否则撤回形态若直接语法崩，下面的「没点名」
+    // 会因为根本没产出违规而假通过。
+    const original = revertDispatchSeeding(dir);
+    const resOld = runGate(dir);
+    assert.match(resOld.out, /项违规|全部通过/, `撤回种子并入后的门没有产出裁决（可能崩溃）：\n${resOld.out.slice(-800)}`);
+    const namedOld = namedViolations(resOld.out, '.claude/skills/oversight/SKILL.md');
+    assert.ok(!namedOld.some((l) => l.includes('asked.mjs')),
+      `撤回种子并入后大小写夹具仍被点名 —— 正向用例抓不住回退：\n${namedOld.join('\n')}`);
+    // 恢复修法后回红，证明是修法本身在承重。
+    writeFileSync(join(dir, GATE), original);
+    const resBack = runGate(dir);
+    assert.ok(namedViolations(resBack.out, '.claude/skills/oversight/SKILL.md').some((l) => l.includes('asked.mjs')),
+      `恢复种子并入后大小写夹具没有回红：\n${resBack.out.slice(-1200)}`);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('M1 残余 · skillPath 在 .claude/skills 之外：入口移掉 asked.mjs 仍红（8de25bb 的行为）', () => {
+  const dir = fixture();
+  try {
+    const cfgPath = join(dir, '.untildone', 'checks.json');
+    const cfg = JSON.parse(readFileSync(cfgPath, 'utf8'));
+    cfg.skillPath = 'skills/oversight/SKILL.md';
+    writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
+    mkdirSync(join(dir, 'skills', 'oversight'), { recursive: true });
+    const text = readFileSync(join(dir, '.claude', 'skills', 'oversight', 'SKILL.md'), 'utf8');
+    const broken = text.split('asked.mjs').join('asked-removed-qa');
+    assert.notEqual(broken, text, '没有在 oversight/SKILL.md 里找到 asked.mjs —— 夹具前提失效');
+    writeFileSync(join(dir, 'skills', 'oversight', 'SKILL.md'), broken);
+
+    const res = runGate(dir);
+    const named = namedViolations(res.out, 'skills/oversight/SKILL.md');
+    assert.ok(named.some((l) => l.includes('asked.mjs')),
+      `.claude/skills 之外的调度入口被排除在 wiring 之外（M1 残余回归）：\n${named.join('\n')}\n${res.out.slice(-1200)}`);
+
+    // 有牙：撤种子并入 → 同一夹具静默；恢复后回红。
+    const original = revertDispatchSeeding(dir);
+    const resOld = runGate(dir);
+    assert.match(resOld.out, /项违规|全部通过/, `撤回种子并入后的门没有产出裁决（可能崩溃）：\n${resOld.out.slice(-800)}`);
+    const namedOld = namedViolations(resOld.out, 'skills/oversight/SKILL.md');
+    assert.ok(!namedOld.some((l) => l.includes('asked.mjs')),
+      `撤回种子并入后外目录夹具仍被点名 —— 正向用例抓不住回退：\n${namedOld.join('\n')}`);
+    writeFileSync(join(dir, GATE), original);
+    const resBack = runGate(dir);
+    assert.ok(namedViolations(resBack.out, 'skills/oversight/SKILL.md').some((l) => l.includes('asked.mjs')),
+      `恢复种子并入后外目录夹具没有回红：\n${resBack.out.slice(-1200)}`);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ── (i2c) M1 残余：roster 目录不是调度判据的盲区（2026-12-14）───────────
+//
+// 红队实测（2026-12-14）：`discoverSkillFiles()` 按原意排除 `roster/`，于是
+// `.claude/skills/roster/wrapper/SKILL.md` 里写 `<!-- untildone:dispatch-role -->`
+// 自声明调度入口、缺 asked.mjs，6 条 wiring 判据一条都不跑、门 exit 0。
+// 同一技能里写坏命令也不会被 checkDocCommands 抓（roster 排除对两者都生效）——
+// 修法选 (a)：只把 roster 下**含标记行**的 SKILL 并入 dispatchSkillFiles()；
+// 非 dispatch 的 roster 技能不受 wiring 判据，checkDocCommands 的 roster 排除不变。
+
+/** 把副本里 dispatchSkillFiles() 的 roster 并入整段删掉（保留种子并入逻辑），
+ *  用于验证「roster 盲区」用例有牙：撤回后同一夹具必须静默。 */
+function revertRosterInclusion(dir) {
+  const gatePath = join(dir, GATE);
+  const src = readFileSync(gatePath, 'utf8');
+  const start = src.indexOf("  const rosterRoot = join(ROOT, '.claude', 'skills', 'roster');");
+  assert.ok(start >= 0, '源码里找不到 roster 并入段 —— 本负向用例前提失效');
+  const endMark = '    walkRoster(rosterRoot);\n  }\n';
+  const end = src.indexOf(endMark, start);
+  assert.ok(end > start, 'roster 并入段的结尾没找到 —— 本负向用例前提失效');
+  writeFileSync(gatePath, src.slice(0, start) + src.slice(end + endMark.length));
+  return src;
+}
+
+test('M1 残余 · roster 下自声明 dispatch 的技能缺 wiring → 6 条违规点名它（修前静默放行）', () => {
+  const dir = fixture();
+  try {
+    mkdirSync(join(dir, '.claude', 'skills', 'roster', 'wrapper'), { recursive: true });
+    writeFileSync(join(dir, '.claude', 'skills', 'roster', 'wrapper', 'SKILL.md'),
+      `# wrapper\n\n${DISPATCH_MARK}\n\n调度入口候选技能。\n`);
+    const res = runGate(dir);
+    const named = namedViolations(res.out, '.claude/skills/roster/wrapper/SKILL.md');
+    for (const needle of ['asked.mjs', 'validate-run.mjs', '--health', '--inbox',
+      'compose-agent-prompt', '--context-from']) {
+      assert.ok(named.some((l) => l.includes(needle)),
+        `roster 下自声明 dispatch 的技能缺 ${needle} 时没有被点名（roster 盲区）：\n${named.join('\n')}\n${res.out.slice(-1200)}`);
+    }
+    assert.equal(named.length, 6,
+      `roster 下自声明 dispatch 的技能应有 6 条 wiring 违规，实际 ${named.length} 条：\n${named.join('\n')}`);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('M1 残余 · roster 下良性技能（无标记行）→ 零条 wiring 违规点名它', () => {
+  const dir = fixture();
+  try {
+    mkdirSync(join(dir, '.claude', 'skills', 'roster', 'benign'), { recursive: true });
+    writeFileSync(join(dir, '.claude', 'skills', 'roster', 'benign', 'SKILL.md'),
+      '# benign\n\n良性候选技能，不涉及调度。\n');
+    const res = runGate(dir);
+    const named = namedViolations(res.out, '.claude/skills/roster/benign/SKILL.md');
+    assert.equal(named.length, 0,
+      `良性 roster 技能被 wiring 判据误红：\n${named.join('\n')}\n${res.out.slice(-1200)}`);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('M1 残余有牙 · 撤回 roster 并入 → roster 下自声明 dispatch 的夹具静默；恢复后回红', () => {
+  const dir = fixture();
+  try {
+    mkdirSync(join(dir, '.claude', 'skills', 'roster', 'wrapper'), { recursive: true });
+    writeFileSync(join(dir, '.claude', 'skills', 'roster', 'wrapper', 'SKILL.md'),
+      `# wrapper\n\n${DISPATCH_MARK}\n\n调度入口候选技能。\n`);
+
+    const original = revertRosterInclusion(dir);
+    const resOld = runGate(dir);
+    assert.match(resOld.out, /项违规|全部通过/, `撤回 roster 并入后的门没有产出裁决（可能崩溃）：\n${resOld.out.slice(-800)}`);
+    const namedOld = namedViolations(resOld.out, '.claude/skills/roster/wrapper/SKILL.md');
+    assert.equal(namedOld.length, 0,
+      `撤回 roster 并入后 roster 夹具仍被点名 —— 正向用例抓不住回退：\n${namedOld.join('\n')}`);
+
+    writeFileSync(join(dir, GATE), original);
+    const resBack = runGate(dir);
+    assert.equal(namedViolations(resBack.out, '.claude/skills/roster/wrapper/SKILL.md').length, 6,
+      `恢复 roster 并入后 roster 夹具没有回红 6 条：\n${resBack.out.slice(-1200)}`);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ── (i3) F1/F2：checkDocConstants 收表口径（2026-12-13）──────────────────
+
+/** 往副本 README 里追加一行声明，跑门，返回违反 checkDocConstants 的行。
+ *  副本用完由调用方删除（每个 claim 一个独立副本，互不污染）。 */
+function gateWithDocClaim(extra) {
+  const dir = fixture();
+  const readme = join(dir, 'README.md');
+  writeFileSync(readme, readFileSync(readme, 'utf8') + '\n' + extra + '\n');
+  const res = runGate(dir);
+  const viol = violationLines(res.out).filter((l) => l.includes('[README.md]') && /而 scripts\//.test(l));
+  const cleanup = () => rmSync(dir, { recursive: true, force: true });
+  return { dir, res, viol, cleanup };
+}
+
+test('F1 · 表达式/小数/歧义键：活文档写任意值零违规（修前 DAY=86400000 红「是 24」）', () => {
+  // DAY / HOUR 是表达式（24 * HOUR、60 * MINUTE）：旧表截成前缀数字 24 / 60。
+  // STALL_THRESHOLD 是小数 0.2：旧表截成 0 —— 注意文档声明正则本身只匹配整数
+  // 声明（`X = 0.2` 根本不进扫描），所以用整数声明 `= 5` 才真正走到「源码是小数
+  // 0.2、文档写 5」这条分支（修前红「里是 0」，修后按小数跳过、仅 ⚠）。
+  // MAX_READ_BYTES 两个文件各有一份表达式（前缀 256 与 4 不同）：歧义键应整键跳过。
+  for (const claim of ['`DAY = 86400000`', '`HOUR = 60`', '`STALL_THRESHOLD = 5`', '`MAX_READ_BYTES = 1`']) {
+    const { dir, res, viol, cleanup } = gateWithDocClaim(claim);
+    try {
+      assert.equal(viol.length, 0,
+        `${claim} 被 checkDocConstants 误判（表达式/小数/歧义键应跳过）：\n${viol.join('\n')}\n${res.out.slice(-1200)}`);
+    } finally { cleanup(); }
+  }
+});
+
+test('F1 · 纯字面量绑定不回归：README 的 MAX_BLOCKS = 6 改 7 → 门红并点名 stop-verify-hook.mjs', () => {
+  const dir = fixture();
+  try {
+    const readme = join(dir, 'README.md');
+    const text = readFileSync(readme, 'utf8');
+    const broken = text.replace('`MAX_BLOCKS = 6`', '`MAX_BLOCKS = 7`');
+    assert.notEqual(broken, text, '没匹配到 README 里的 MAX_BLOCKS = 6 —— 夹具前提失效');
+    writeFileSync(readme, broken);
+    const res = runGate(dir);
+    const viol = violationLines(res.out).filter((l) => l.includes('[README.md]') && /MAX_BLOCKS/.test(l));
+    assert.ok(viol.some((l) => /MAX_BLOCKS = 7/.test(l) && /stop-verify-hook\.mjs 里是 6/.test(l)),
+      `README MAX_BLOCKS 改错后门未红点名 stop-verify-hook.mjs：\n${viol.join('\n')}\n${res.out.slice(-1200)}`);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('F1 有牙 · 把收表正则换回旧的前缀形态 → DAY=86400000 变红（正向用例抓得住回退）', () => {
+  const dir = fixture();
+  try {
+    // 旧形态：LITERAL_RE 只取数字前缀，尾部不再要求干净 —— 表达式/小数重新入表。
+    const gatePath = join(dir, GATE);
+    const src = readFileSync(gatePath, 'utf8');
+    const anchor = '  const LITERAL_RE = /^(\\d[\\d_]*)(\\s*;\\s*(?:\\/\\/[^\\n]*)?|\\s*(?:\\/\\/[^\\n]*)?)$/;';
+    assert.ok(src.includes(anchor), '没有匹配到 LITERAL_RE —— 本负向用例前提失效');
+    writeFileSync(gatePath, src.replace(anchor, '  const LITERAL_RE = /^(\\d[\\d_]*)/;'));
+    const readme = join(dir, 'README.md');
+    writeFileSync(readme, readFileSync(readme, 'utf8') + '\n`DAY = 86400000`\n');
+    const res = runGate(dir);
+    const viol = violationLines(res.out).filter((l) => l.includes('[README.md]') && /DAY/.test(l));
+    assert.ok(viol.some((l) => /DAY = 86400000/.test(l) && /watch\.mjs 里是 24/.test(l)),
+      `撤回 F1 收表口径后 DAY=86400000 没有变红 —— 正向用例抓不住回退：\n${viol.join('\n')}`);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('F2 · scripts/ 下的点文件不参与常量对照（.tmp-neg-shadow.mjs 的键不被读）', () => {
+  const dir = fixture();
+  try {
+    // 唯一键 QA_SHADOW_KEY 只在点文件里声明；README 写一个假值。
+    // 若点文件被读入表（F2 修前），README 会被判「与 .tmp-neg-shadow.mjs 不一致」而红。
+    writeFileSync(join(dir, 'scripts', '.tmp-neg-shadow.mjs'),
+      'export const QA_SHADOW_KEY = 111;\nexport const MAX_BLOCKS = 999;\n');
+    const readme = join(dir, 'README.md');
+    writeFileSync(readme, readFileSync(readme, 'utf8') + '\n`QA_SHADOW_KEY = 222`\n');
+    const res = runGate(dir);
+    const viol = violationLines(res.out);
+    assert.ok(!viol.some((l) => l.includes('QA_SHADOW_KEY')),
+      `点文件被 checkDocConstants 读入表（F2 回归）：\n${viol.join('\n')}\n${res.out.slice(-1200)}`);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('F2 有牙 · 去掉点文件过滤 → QA_SHADOW_KEY 的假值红回来（正向用例抓得住回退）', () => {
+  const dir = fixture();
+  try {
+    const gatePath = join(dir, GATE);
+    const src = readFileSync(gatePath, 'utf8');
+    const anchor = 'for (const f of readdirSync(dir).filter((x) => x.endsWith(\'.mjs\') && !x.endsWith(\'.test.mjs\') && !x.startsWith(\'.\'))) {';
+    assert.ok(src.includes(anchor), '没有匹配到 checkDocConstants 的文件过滤 —— 本负向用例前提失效');
+    writeFileSync(gatePath, src.replace(anchor,
+      'for (const f of readdirSync(dir).filter((x) => x.endsWith(\'.mjs\') && !x.endsWith(\'.test.mjs\'))) {'));
+    writeFileSync(join(dir, 'scripts', '.tmp-neg-shadow.mjs'),
+      'export const QA_SHADOW_KEY = 111;\nexport const MAX_BLOCKS = 999;\n');
+    const readme = join(dir, 'README.md');
+    writeFileSync(readme, readFileSync(readme, 'utf8') + '\n`QA_SHADOW_KEY = 222`\n');
+    const res = runGate(dir);
+    const viol = violationLines(res.out).filter((l) => l.includes('QA_SHADOW_KEY'));
+    assert.ok(viol.length >= 1,
+      `撤回 F2 点过滤后 QA_SHADOW_KEY 没有变红 —— 正向用例抓不住回退：\n${viol.join('\n')}`);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 // ── (j) DF-067：脚本可达性 —— 真孤儿点名 + 测试夹具自声明放行 ─────────────
 
 test('DF-067 · 无入口引用/无 import 的孤儿脚本 → 门红点名；带 @gate-test-fixture 自声明 → 不点名', () => {
@@ -593,5 +1105,44 @@ test('DF-067 · 无入口引用/无 import 的孤儿脚本 → 门红点名；�
     viol = violationLines(res.out);
     assert.ok(!viol.some((l) => l.includes('qa-orphan-fixture.mjs') && l.includes('真孤儿')),
       `带 @gate-test-fixture 自声明的夹具仍被当孤儿：\n${viol.join('\n')}`);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ── (k) F4：动态 import 也算「被 import」（2026-12-13）────────────────────
+//
+// 旧判据只认静态 `from './x.mjs'`。本仓 watch.mjs 用 `await import('./notify.mjs')`
+// 加载模块 —— 一个「只被动态 import、不在任何入口文本出现」的模块会被误判真孤儿。
+
+test('F4 · 只被动态 import 的模块不判真孤儿；真孤儿仍红（撤回动态识别则红）', () => {
+  const dir = fixture();
+  try {
+    // 父子夹具：父带 @gate-test-fixture（它不是真孤儿），child 只被父动态 import。
+    writeFileSync(join(dir, 'scripts', 'qa-dyn-parent.mjs'), [
+      '// @gate-test-fixture（仅存在于测试副本）',
+      'export async function loadChild() { return import("./qa-dyn-child.mjs"); }',
+    ].join('\n'));
+    writeFileSync(join(dir, 'scripts', 'qa-dyn-child.mjs'),
+      'export const QA_DYN_CHILD = 1;\n');
+    let res = runGate(dir);
+    let viol = violationLines(res.out);
+    assert.ok(!viol.some((l) => l.includes('qa-dyn-child.mjs') && l.includes('真孤儿')),
+      `只被动态 import 的模块被误判真孤儿（F4 回归）：\n${viol.join('\n')}`);
+
+    // 有牙：在副本里把动态正则撤回（只留静态），同一夹具必须变红。
+    const gatePath = join(dir, GATE);
+    let src = readFileSync(gatePath, 'utf8');
+    const dynAnchor = "  const dynamicImportRe = /import\\s*\\(\\s*['\"]\\.\\/([A-Za-z0-9_.-]+)\\.mjs['\"]\\s*\\)/g;\n";
+    assert.ok(src.includes(dynAnchor), '没有匹配到 dynamicImportRe 行 —— 本负向用例的前提失效');
+    src = src.replace(dynAnchor, '');
+    // 对应收集循环里的第二条 matchAll 也要摘掉（只摘定义会让代码引用未定义变量直接炸，
+    // 那是语法/引用错误而不是「动态识别被撤回」的干净回退）。
+    const dynLoop = "      for (const m of src.matchAll(dynamicImportRe)) {\n        importedModules.add(m[1] + '.mjs');\n      }\n";
+    assert.ok(src.includes(dynLoop), '没有匹配到动态 import 收集循环 —— 本负向用例的前提失效');
+    src = src.replace(dynLoop, '');
+    writeFileSync(gatePath, src);
+    res = runGate(dir);
+    viol = violationLines(res.out);
+    assert.ok(viol.some((l) => l.includes('qa-dyn-child.mjs') && l.includes('真孤儿')),
+      `撤回动态 import 识别后 child 没有被判真孤儿 —— 正向用例抓不住回退：\n${viol.join('\n')}`);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
